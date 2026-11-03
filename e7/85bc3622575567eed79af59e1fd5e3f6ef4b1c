@@ -1,0 +1,19 @@
+examples/snapshot-rollback-clone/bench_create_concurrency.py
+  s_5fad0053841f06::t_317678344c6e5c 46-54,101-107,110-120
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "e785bc3622575567eed79af59e1fd5e3f6ef4b1c",
+  "prompts": {},
+  "sessions": {
+    "s_5fad0053841f06": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c79e8027-cec5-4925-a54a-cc580ce34e4d",
+        "model": "unknown"
+      },
+      "human_author": "luckercs <2269732520@qq.com>"
+    }
+  }
+}
