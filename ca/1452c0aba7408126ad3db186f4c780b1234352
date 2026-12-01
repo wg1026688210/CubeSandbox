@@ -1,0 +1,51 @@
+examples/snapshot-rollback-clone/bench_clone_concurrency.py
+  s_c81138833a972b::t_164c59848e7584 47,50
+  s_955a6ded345a7f::t_166b4f752f52d6 58-63
+examples/snapshot-rollback-clone/bench_create_concurrency.py
+  s_c81138833a972b::t_d3f06010bb8b08 67-69,71-72,74,76-78
+  s_955a6ded345a7f::t_3585baa8f52dcc 22,59-66,70,73,75,79-82
+  s_5fad0053841f06::t_317678344c6e5c 46-54,101-107,110-120
+examples/snapshot-rollback-clone/bench_pause_resume_concurrency.py
+  s_c81138833a972b::t_36f52de6aacd85 96-123
+examples/snapshot-rollback-clone/bench_rollback_concurrency.py
+  s_c81138833a972b::t_c93479009054de 59-81,86
+  s_955a6ded345a7f::t_7a3d32acc1ff17 82-85,87-90
+examples/snapshot-rollback-clone/bench_snapshot_concurrency.py
+  s_c81138833a972b::t_1150ab9978ecdd 44,54-59,61-62,64,66-68,73
+  s_955a6ded345a7f::t_63de018a7f4977 21,46-53,60,63,65,69-72,74-77
+examples/snapshot-rollback-clone/bench_snapshot_dirty.py
+  s_c81138833a972b::t_1fc0ce2ea02317 89-90,134,141,144-145
+  s_955a6ded345a7f::t_a2ec47447e9fe4 146-149,151-154
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "ca1452c0aba7408126ad3db186f4c780b1234352",
+  "prompts": {},
+  "sessions": {
+    "s_5fad0053841f06": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c79e8027-cec5-4925-a54a-cc580ce34e4d",
+        "model": "unknown"
+      },
+      "human_author": "luckercs <2269732520@qq.com>"
+    },
+    "s_955a6ded345a7f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1fad899a-92a7-40ab-9e48-50504d1f2935",
+        "model": "unknown"
+      },
+      "human_author": "luckercs <2269732520@qq.com>"
+    },
+    "s_c81138833a972b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3031949d-4a65-4d38-92ed-5815cf576651",
+        "model": "unknown"
+      },
+      "human_author": "luckercs <2269732520@qq.com>"
+    }
+  }
+}
