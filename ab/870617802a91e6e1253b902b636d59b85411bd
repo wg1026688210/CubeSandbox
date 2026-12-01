@@ -1,0 +1,29 @@
+examples/snapshot-rollback-clone/bench_clone_concurrency.py
+  s_c81138833a972b::t_164c59848e7584 47,50,58,61
+examples/snapshot-rollback-clone/bench_create_concurrency.py
+  s_c81138833a972b::t_d3f06010bb8b08 52-64
+examples/snapshot-rollback-clone/bench_pause_resume_concurrency.py
+  s_c81138833a972b::t_36f52de6aacd85 96-123
+examples/snapshot-rollback-clone/bench_rollback_concurrency.py
+  s_c81138833a972b::t_c93479009054de 59-84
+examples/snapshot-rollback-clone/bench_snapshot_concurrency.py
+  s_c81138833a972b::t_1150ab9978ecdd 43,45-62
+examples/snapshot-rollback-clone/bench_snapshot_dirty.py
+  s_c81138833a972b::t_1fc0ce2ea02317 89-90,134,141,144-146,148
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "ab870617802a91e6e1253b902b636d59b85411bd",
+  "prompts": {},
+  "sessions": {
+    "s_c81138833a972b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3031949d-4a65-4d38-92ed-5815cf576651",
+        "model": "unknown"
+      },
+      "human_author": "luckercs <2269732520@qq.com>"
+    }
+  }
+}
