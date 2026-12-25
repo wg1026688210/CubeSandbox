@@ -1,0 +1,14 @@
+CubeMaster/pkg/nodemeta/service.go
+  h_8f320e53885ad1 4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "1ad2ad0e774bd5baa77ba990e43af96a317fdb17",
+  "prompts": {},
+  "humans": {
+    "h_8f320e53885ad1": {
+      "author": "luckercs <2269732520@qq.com>"
+    }
+  }
+}
