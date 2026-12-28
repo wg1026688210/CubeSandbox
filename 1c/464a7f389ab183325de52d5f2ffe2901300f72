@@ -1,0 +1,14 @@
+CubeMaster/pkg/templatecenter/convert_node_test.go
+  h_8f320e53885ad1 46-49
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "1c464a7f389ab183325de52d5f2ffe2901300f72",
+  "prompts": {},
+  "humans": {
+    "h_8f320e53885ad1": {
+      "author": "luckercs <2269732520@qq.com>"
+    }
+  }
+}
