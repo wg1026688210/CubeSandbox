@@ -1,0 +1,23 @@
+CubeMaster/pkg/templatecenter/convert.go
+  s_777b67ea59631e::t_d5340bf03d9b72 124,129-145,222-225,281,292-296,368-371,703-713,715,723-724,727-733,735-736,739,767-768
+CubeMaster/pkg/templatecenter/convert_node_test.go
+  s_777b67ea59631e::t_9f5e18e7957bdd 81
+CubeMaster/pkg/templatecenter/convert_test.go
+  s_777b67ea59631e::t_99d940b5ac1c5b 366,406,409-410,417-421,432-434,436,442,446-449,488-489,492,533,536-537,544-546,554-556,561-562,599-600,602,631,639,1345,1398,1402-1413,1417-1418,1504,1543-1544,1550,1560,1563-1574
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "60f0d14d64d4bb30dc13a933d09586dfdbb1e5f3",
+  "prompts": {},
+  "sessions": {
+    "s_777b67ea59631e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a4ed4dd4-ae8c-446c-a35d-3d0229290296",
+        "model": "unknown"
+      },
+      "human_author": "luckercs <2269732520@qq.com>"
+    }
+  }
+}
