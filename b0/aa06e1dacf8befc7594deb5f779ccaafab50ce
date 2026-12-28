@@ -1,0 +1,21 @@
+CubeMaster/pkg/templatecenter/convert.go
+  s_777b67ea59631e::t_86a87b9da01340 154-172,185,198-200,468-497
+CubeMaster/pkg/templatecenter/convert_test.go
+  s_777b67ea59631e::t_a2d315f0339056 149-260
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "b0aa06e1dacf8befc7594deb5f779ccaafab50ce",
+  "prompts": {},
+  "sessions": {
+    "s_777b67ea59631e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a4ed4dd4-ae8c-446c-a35d-3d0229290296",
+        "model": "unknown"
+      },
+      "human_author": "luckercs <2269732520@qq.com>"
+    }
+  }
+}
