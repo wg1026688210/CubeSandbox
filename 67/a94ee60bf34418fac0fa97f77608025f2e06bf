@@ -1,0 +1,35 @@
+Cubelet/services/cubebox/appsnapshot.go
+  s_2f225507d8136d::t_d041f023fe10bd 914
+Cubelet/services/cubebox/cube_container_create.go
+  s_2f225507d8136d::t_37bfda7057199c 1665,1685,1689
+Cubelet/services/cubebox/rollback.go
+  s_2f225507d8136d::t_455328f995b243 205
+Cubelet/services/cubebox/snapshot_shim.go
+  s_2f225507d8136d::t_d2f82bff96052a 23,141
+Cubelet/storage/hybrid_memory_test.go
+  s_2f225507d8136d::t_3619f7db1f1b4a 609,1598
+Cubelet/storage/hybrid_metadata.go
+  s_2f225507d8136d::t_53539e1025450b 19,90-92
+Cubelet/storage/hybrid_publish.go
+  s_2f225507d8136d::t_b79ef04b5ce088 16,94,107,110,113,130,132-141,163-164,310
+Cubelet/storage/hybrid_store_test.go
+  s_2f225507d8136d::t_989f983357643a 2717
+Cubestor/src/bin/cubestorcli.rs
+  s_2f225507d8136d::t_a2877bca3b62ee 80-81,90,463,472,1055-1063,4050,4110,4492,13456-13465
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "67a94ee60bf34418fac0fa97f77608025f2e06bf",
+  "prompts": {},
+  "sessions": {
+    "s_2f225507d8136d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0353869b-38c8-4ea5-86ce-99397bb37d19",
+        "model": "unknown"
+      },
+      "human_author": "wgcn <wanggang@apache.com>"
+    }
+  }
+}
