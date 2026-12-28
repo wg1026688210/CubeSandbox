@@ -2714,7 +2714,7 @@ func TestCubestorPublisherPrunesExpiredAndForgottenStates(t *testing.T) {
 
 	// Starting a new publish evicts expired finished entries while keeping
 	// recent and active entries.
-	pub.start("fresh")
+	pub.start(context.Background(), "fresh")
 	pub.mu.Lock()
 	st := pub.states["fresh"]
 	_, hasExpired := pub.states["expired"]

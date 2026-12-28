@@ -1662,6 +1662,7 @@ func (l *local) runContainer(
 
 	taskStart := time.Now()
 	taskCtx, endTask := telemetry.Stage(ctx, telemetry.SpanRuntimeTask)
+	finishIO := storage.ObserveCubestorIO(taskCtx, "runtime_task_create")
 	task, err := c.NewTask(taskCtx, ioCreater, taskOpts...)
 	if err != nil {
 		// Reap for every container, not only the pod. CubeShim answers
@@ -1681,9 +1682,11 @@ func (l *local) runContainer(
 			withdrawIntent = func() {}
 		}
 		taskErr := transformError(err)
+		finishIO(taskErr)
 		endTask(taskErr)
 		return taskErr
 	}
+	finishIO(nil)
 	endTask(nil)
 	workflow.RecordCreateMetric(ctx, err,
 		constants.CubeShimCreatetId,

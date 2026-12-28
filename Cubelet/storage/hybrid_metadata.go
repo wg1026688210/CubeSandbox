@@ -16,6 +16,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 )
 
@@ -86,7 +87,9 @@ func cubestorMetadataPublished(ctx context.Context, id string) (bool, error) {
 // publishCubestorMetadata runs after all data images have been uploaded. Each
 // file is synced on the writeback-disabled shared mount before the whole
 // package becomes visible through an atomic directory rename.
-func publishCubestorMetadata(ctx context.Context, id string) error {
+func publishCubestorMetadata(ctx context.Context, id string) (retErr error) {
+	ctx, sp := startCubestorSpan(ctx, "cubelet.cubestor.publish_metadata", telemetry.Str(telemetry.AttrSnapshotID, id))
+	defer func() { sp.End(retErr) }()
 	entry, err := GetLocalSnapshotFor(ctx, cow.BackendCubestor, id)
 	if err != nil {
 		return err

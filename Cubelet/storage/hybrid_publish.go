@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 )
 
@@ -90,7 +91,7 @@ func (p *cubestorPublisher) Upload(ctx context.Context, snapshotID string) (*cow
 		})
 		return nil, err
 	}
-	p.start(id)
+	p.start(ctx, id)
 	return uuids, nil
 }
 
@@ -103,13 +104,13 @@ const (
 
 // start launches one background publish per snapshot id. A second call for the
 // same id joins the running one instead of queueing another merge.
-func (p *cubestorPublisher) start(id string) {
+func (p *cubestorPublisher) start(traceFrom context.Context, id string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.startLocked(id)
+	p.startLocked(traceFrom, id)
 }
 
-func (p *cubestorPublisher) startLocked(id string) {
+func (p *cubestorPublisher) startLocked(traceFrom context.Context, id string) {
 	now := time.Now()
 	// Evict finished states past TTL so a long-lived Cubelet does not leak map
 	// entries across tens of thousands of snapshots/pauses.
@@ -126,15 +127,22 @@ func (p *cubestorPublisher) startLocked(id string) {
 	p.states[id] = state
 
 	go func() {
-		// Deliberately detached from the request context: the snapshot RPC has
-		// already returned, so its context is cancelled.
-		ctx, cancel := context.WithTimeout(context.Background(), cubestorPublishTimeout)
+		ctx, cancel := context.WithTimeout(telemetry.DetachTrace(context.Background(), traceFrom), cubestorPublishTimeout)
 		defer cancel()
+		ctx, sp := startCubestorSpan(ctx, "cubelet.cubestor.publish", telemetry.Str(telemetry.AttrSnapshotID, id))
+		started := time.Now()
+		names, err := cubestorPackageObjectNames(ctx, id)
+		defer func() {
+			p.mu.Lock()
+			retries := state.busyRetries
+			p.mu.Unlock()
+			sp.SetAttrs(telemetry.Int("busy_retries", retries), telemetry.Int64("elapsed_ms", time.Since(started).Milliseconds()))
+			sp.End(err)
+		}()
 		// A busy object is not a failure: another export (usually a restore
 		// mapping this package's memory) still holds its overlay lock, and
 		// there is nothing to do but wait for it. Keeping the state alive keeps
 		// remote_status in progress, which is what Master polls.
-		names, err := cubestorPackageObjectNames(ctx, id)
 		for err == nil {
 			err = p.publish(ctx, id, names)
 			if !errors.Is(err, errCubestorPublishBusy) {
@@ -152,6 +160,8 @@ func (p *cubestorPublisher) startLocked(id string) {
 		}
 		if err != nil {
 			log.G(ctx).WithFields(map[string]interface{}{"snapshot_id": id}).Errorf("cubestor publish failed: %v", err)
+		} else {
+			log.G(ctx).Infof("cubestor publish done: snapshot=%s cost=%s busy_retries=%d volumes=%d", id, time.Since(started).Round(time.Millisecond), state.busyRetries, len(names))
 		}
 		if len(names) == 0 {
 			names = []string{cowTemplateMemoryName(id)}
@@ -297,7 +307,7 @@ func (p *cubestorPublisher) recoverPublish(ctx context.Context, id string, probe
 		probe.status.Message = "all volumes present in shared image"
 	default:
 		// Restart only for confirmed absence, before admitting another probe.
-		p.startLocked(id)
+		p.startLocked(ctx, id)
 		probe.status.State = cow.RemoteStateRunning
 		probe.status.Message = "publish restarted"
 	}

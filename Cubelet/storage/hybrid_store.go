@@ -19,9 +19,11 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubecow"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 )
 
@@ -370,7 +372,11 @@ func runCubestorCommand(ctx context.Context, name string, args ...string) ([]byt
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err := cmd.Run()
+	if timing, ok := ctx.Value(cubestorCLITimingKey{}).(*cubestorCLITimingCapture); ok {
+		timing.lines = extractCubestorTiming(stderr.Bytes())
+	}
+	if err != nil {
 		return stderr.Bytes(), err
 	}
 	return stdout.Bytes(), nil
@@ -390,10 +396,23 @@ func (s *HybridStore) commandTimeout(args []string) time.Duration {
 	return s.timeout
 }
 
-func (s *HybridStore) command(ctx context.Context, args ...string) ([]byte, error) {
+func (s *HybridStore) command(ctx context.Context, args ...string) (out []byte, retErr error) {
 	if s == nil || s.run == nil {
 		return nil, ErrCubestorNotReady
 	}
+	verb := ""
+	if len(args) > 0 {
+		verb = args[0]
+	}
+	spanAttrs := []telemetry.Attr{telemetry.Str("cubestor.verb", verb)}
+	for _, kv := range [][2]string{{"--name", "cubestor.volume"}, {"--src", "cubestor.src"}, {"--dst", "cubestor.dst"}} {
+		if v := cubestorFlagValue(args, kv[0]); v != "" {
+			spanAttrs = append(spanAttrs, telemetry.Str(kv[1], v))
+		}
+	}
+	ctx, sp := startCubestorSpan(ctx, "cubelet.cubestor.cli."+verb, spanAttrs...)
+	defer func() { sp.End(retErr) }()
+
 	runCtx := ctx
 	cancel := func() {}
 	if limit := s.commandTimeout(args); limit > 0 {
@@ -412,7 +431,13 @@ func (s *HybridStore) command(ctx context.Context, args ...string) ([]byte, erro
 	if s.configPath != "" {
 		full = append([]string{"-c", s.configPath}, full...)
 	}
+	timing := &cubestorCLITimingCapture{}
+	if trace.SpanContextFromContext(ctx).IsSampled() && verb != "stats" {
+		full = append([]string{"--debug"}, full...)
+		runCtx = context.WithValue(runCtx, cubestorCLITimingKey{}, timing)
+	}
 	out, err := s.run(runCtx, s.cubestorCLIPath, full...)
+	applyCubestorCLITiming(ctx, sp, verb, timing.lines)
 	if err != nil {
 		if runCtx.Err() == nil && !isCubestorProcessSignaled(err) {
 			var cmdName string
@@ -1165,6 +1190,13 @@ func (s *HybridStore) ResolveDevPath(ctx context.Context, name, kind string) (st
 }
 
 func (s *HybridStore) resolveDevPath(ctx context.Context, name, kind string, readOnlyCache bool) (string, error) {
+	ctx, sp := startCubestorSpan(ctx, "cubelet.cubestor.resolve_dev", telemetry.Str("volume", name), telemetry.Str("kind", kind))
+	dev, err := s.resolveDevPathInner(ctx, name, kind, readOnlyCache)
+	sp.End(err)
+	return dev, err
+}
+
+func (s *HybridStore) resolveDevPathInner(ctx context.Context, name, kind string, readOnlyCache bool) (string, error) {
 	if err := validateCubestorName(name); err != nil {
 		return "", err
 	}
@@ -1371,7 +1403,10 @@ func (s *HybridStore) DeactivateByKind(ctx context.Context, name, kind string) e
 // cache into cubestord's local overlay cache via `cubestorcli flush --light`
 // (sync_file_range), without issuing fsync/NBD_CMD_FLUSH and without detaching
 // the device.
-func (s *HybridStore) FlushDeviceLight(ctx context.Context, name, kind string) error {
+func (s *HybridStore) FlushDeviceLight(ctx context.Context, name, kind string) (retErr error) {
+	ctx, sp := startCubestorSpan(ctx, "cubelet.cubestor.flush_light", telemetry.Str("volume", name), telemetry.Str("kind", kind))
+	finishIO := observeCubestorIOWith(ctx, s.controlSocket, "flush_light")
+	defer func() { finishIO(retErr); sp.End(retErr) }()
 	if err := validateCubestorName(name); err != nil {
 		return err
 	}
@@ -1404,7 +1439,9 @@ func (s *HybridStore) publishVolume(ctx context.Context, name string) error {
 	return s.publishVolumeLocked(ctx, name)
 }
 
-func (s *HybridStore) publishVolumeLocked(ctx context.Context, name string) error {
+func (s *HybridStore) publishVolumeLocked(ctx context.Context, name string) (retErr error) {
+	ctx, sp := startCubestorSpan(ctx, "cubelet.cubestor.publish_volume", telemetry.Str("volume", name))
+	defer func() { sp.End(retErr) }()
 	_, err := s.command(ctx, "sync", "--name", name)
 	if isCubestorAlreadyPublished(err) {
 		return nil

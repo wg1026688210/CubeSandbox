@@ -77,7 +77,8 @@ const OP_COPY_FILE_RANGE: usize = 0;
 const OP_READ_WRITE: usize = 1;
 const OP_FSYNC: usize = 2;
 const OP_FLOCK: usize = 3;
-const OP_N: usize = 6;
+const OP_THROTTLE: usize = 6;
+const OP_N: usize = 7;
 
 const OP_NAMES: [&str; OP_N] = [
     "copy_file_range",
@@ -86,6 +87,7 @@ const OP_NAMES: [&str; OP_N] = [
     "flock",
     "rename",
     "page-copy",
+    "throttle",
 ];
 
 static DEBUG_ON: AtomicBool = AtomicBool::new(false);
@@ -458,8 +460,10 @@ static OP_NS: [AtomicU64; OP_N] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
+    AtomicU64::new(0),
 ];
 static OP_CALLS: [AtomicU32; OP_N] = [
+    AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),
@@ -1046,6 +1050,15 @@ fn fsync_fd_timed(fd: RawFd, path: &str) {
         die_io(format!("fdatasync {path}"), e);
     }
     account(OP_FSYNC, t);
+}
+
+fn reserve_limited(limiter: &DirectionLimit, ops: u64, bytes: u64) {
+    let t = debug_start();
+    let res = limiter.reserve(ops, bytes);
+    account(OP_THROTTLE, t);
+    if let Err(err) = res {
+        die_error(err);
+    }
 }
 
 fn fsync_dir_timed(dir: &str) {
@@ -4034,9 +4047,7 @@ fn sync_remap_data(
             );
             for (start_sblk, run_blocks) in runs {
                 let byte_len = (run_blocks as u64) * (block_bytes as u64);
-                limiter
-                    .reserve(1, byte_len)
-                    .unwrap_or_else(|err| die_error(err));
+                reserve_limited(limiter, 1, byte_len);
                 let off = data_begin + u64::from(start_sblk - 1) * (block_bytes as u64);
                 if let Err(e) = shared_io.discard(off, byte_len) {
                     die_io(format!("discard {shared_path}"), e);
@@ -4096,9 +4107,7 @@ fn sync_remap_data(
 
             for (start_sblk, run_blocks) in runs {
                 let byte_len = run_blocks * block_bytes;
-                limiter
-                    .reserve(1, byte_len as u64)
-                    .unwrap_or_else(|err| die_error(err));
+                reserve_limited(limiter, 1, byte_len as u64);
 
                 run_lblks.clear();
                 run_is_dirty.clear();
@@ -4480,9 +4489,7 @@ fn sync_images(
             for (chunk, start_blk, run_blocks) in runs {
                 let byte_len = run_blocks * block_bytes;
                 // One coalesced copy is one operation. Bandwidth still counts bytes.
-                limiter
-                    .reserve(1, byte_len as u64)
-                    .unwrap_or_else(|err| die_error(err));
+                reserve_limited(limiter, 1, byte_len as u64);
                 let data = chunk_data_begin(
                     shared_info.chunk_meta_offset,
                     shared_info.chunk_meta_bytes,
@@ -13444,6 +13451,16 @@ end
                 .0,
             libc::EPROTO
         );
+    }
+
+    #[test]
+    fn reserve_limited_counts_throttle_accounting() {
+        let limiter = DirectionLimit::new(0, 0);
+        DEBUG_ON.store(true, Ordering::Relaxed);
+        let before = OP_CALLS[OP_THROTTLE].load(Ordering::Relaxed);
+        reserve_limited(&limiter, 1, 4096);
+        assert_eq!(OP_CALLS[OP_THROTTLE].load(Ordering::Relaxed), before + 1);
+        DEBUG_ON.store(false, Ordering::Relaxed);
     }
 
     #[test]

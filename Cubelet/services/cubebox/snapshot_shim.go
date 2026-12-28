@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/capability"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
 
@@ -137,6 +138,7 @@ func (s *service) captureSnapshotWithShim(
 	snapshotID, path, memoryDevPath, snapshotType, rootfsHostPath string,
 	mode snapshotmode.Mode,
 ) error {
+	defer storage.ObserveCubestorIO(ctx, "snapshot_capture")(nil)
 	config, err := buildFrozenSnapshotConfig(snapshotID, path, memoryDevPath, snapshotType, rootfsHostPath, mode)
 	if err != nil {
 		return err

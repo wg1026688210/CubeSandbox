@@ -202,6 +202,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	}
 
 	restoreCtx := rt.startRestore(ctx, backend)
+	defer storage.ObserveCubestorIO(restoreCtx, "rollback_restore")(nil)
 
 	rollbackTime := time.Now().UTC()
 	var rollbackTask containerd.Task

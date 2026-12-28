@@ -606,7 +606,7 @@ func TestMemoryDevicePublishFailureAndRestartClearsPublishing(t *testing.T) {
 			}
 			return nil, nil
 		}
-		s.publisher.start("snap-test")
+		s.publisher.start(context.Background(), "snap-test")
 		s.publisher.mu.Lock()
 		done := s.publisher.states["snap-test"].done
 		s.publisher.mu.Unlock()
@@ -1595,7 +1595,7 @@ func TestMemoryDevicePublishRestartAfterFinishedState(t *testing.T) {
 	p.states["snap-test"] = &cubestorPublishState{done: oldDone, started: time.Now().Add(-time.Minute), finished: time.Now()}
 
 	// Starting a new publish must not return early and strand publishing=true.
-	p.start("snap-test")
+	p.start(context.Background(), "snap-test")
 	p.mu.Lock()
 	st := p.states["snap-test"]
 	p.mu.Unlock()

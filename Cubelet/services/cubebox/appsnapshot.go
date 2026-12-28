@@ -911,6 +911,7 @@ func buildCubeRuntimeSnapshotArgs(sandboxID string, spec *CubeboxSnapshotSpec, s
 }
 
 func (s *service) executeCubeRuntimeSnapshot(ctx context.Context, sandboxID string, spec *CubeboxSnapshotSpec, snapshotPath, memoryVol, snapshotType string) error {
+	defer storage.ObserveCubestorIO(ctx, "legacy_snapshot_memory")(nil)
 	snapshotType = legacyCubeRuntimeSnapshotType(snapshotType)
 	stepLog := log.G(ctx).WithFields(CubeLog.Fields{
 		"sandboxID":    sandboxID,
