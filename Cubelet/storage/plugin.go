@@ -233,6 +233,10 @@ type CowCubestorUserConfig struct {
 	// `cubestorcli create`. Defaults to false.
 	VerifyCRC           bool   `toml:"verify_crc"`
 	MemoryDeviceIdleTTL uint32 `toml:"memory_device_idle_ttl"`
+	// OfflineSourceRoot is the directory holding migration bundle cases for
+	// offline convert. CUBE_OFFLINE_SOURCE_ROOT overrides it; empty defaults to
+	// /data/cubelet/storage/cubestor/offline.
+	OfflineSourceRoot string `toml:"offline_source_root"`
 }
 
 // CowJFSUserConfig is the operator-facing `[cow.jfs]` block. backend=jfs
