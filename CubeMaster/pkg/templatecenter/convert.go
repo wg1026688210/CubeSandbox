@@ -72,6 +72,8 @@ type ConvertResult struct {
 	ID       string
 	Backend  string
 	NodeID   string
+	DryRun   bool
+	Plan     *OfflineConvertPlan
 }
 
 var (
@@ -80,7 +82,11 @@ var (
 )
 
 func callConvertPackage(ctx context.Context, nodeIP string, req *snapshotv1.ConvertRequest) (*snapshotv1.ConvertResponse, error) {
-	rpcCtx, cancel := context.WithTimeout(ctx, SnapshotOperationTimeout())
+	timeout := SnapshotOperationTimeout()
+	if isOfflineSourceBackend(req.GetSourceBackend()) {
+		timeout = OfflineConvertTimeout()
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return cubelet.ConvertPackage(rpcCtx, cubelet.GetCubeletAddr(nodeIP), req)
 }
@@ -245,6 +251,7 @@ func ConvertTemplate(ctx context.Context, sourceID, targetBackend string) (*Conv
 		return result, err
 	}
 	invalidateTemplateCaches(newID)
+	registerConvertedLocality(newID, converted)
 	return result, nil
 }
 
@@ -391,6 +398,7 @@ func ConvertSnapshot(ctx context.Context, sourceID, targetBackend string) (*Conv
 		return result, err
 	}
 	invalidateTemplateCaches(newID)
+	registerConvertedLocality(newID, []ReplicaStatus{replica})
 	return result, nil
 }
 
@@ -442,13 +450,21 @@ func convertedTargetID(prefix, sourceID, backend string) string {
 }
 
 func canRetryConvert(status string, updatedAt time.Time) bool {
-	return status == StatusFailed || (status == StatusCreating && convertAttemptExpired(updatedAt))
+	return canRetryConvertWithLease(status, updatedAt, convertLease)
+}
+
+func canRetryConvertWithLease(status string, updatedAt time.Time, lease time.Duration) bool {
+	return status == StatusFailed || (status == StatusCreating && convertAttemptExpiredWithLease(updatedAt, lease))
 }
 
 // Recheck eligibility in the UPDATE, after node selection and artifact locking.
 func retryableConvert(q *gorm.DB) *gorm.DB {
+	return retryableConvertWithLease(q, convertLease)
+}
+
+func retryableConvertWithLease(q *gorm.DB, lease time.Duration) *gorm.DB {
 	return q.Where("(status = ? OR (status = ? AND updated_at < ?))",
-		StatusFailed, StatusCreating, time.Now().Add(-convertLease))
+		StatusFailed, StatusCreating, time.Now().Add(-lease))
 }
 
 func renewConvertLease(ctx context.Context, row *models.TemplateDefinition) error {
@@ -541,6 +557,10 @@ func lockAndMarkConvertedArtifactInTx(ctx context.Context, tx *gorm.DB, artifact
 }
 
 func upsertCreatingConvertedDefinition(ctx context.Context, retry bool, row *models.TemplateDefinition) error {
+	return upsertCreatingConvertedDefinitionWithLease(ctx, retry, row, convertLease)
+}
+
+func upsertCreatingConvertedDefinitionWithLease(ctx context.Context, retry bool, row *models.TemplateDefinition, lease time.Duration) error {
 	err := store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := lockAndMarkConvertedArtifactInTx(ctx, tx, row.RootfsArtifactID, row.InstanceType, row.RequestJSON); err != nil {
 			return err
@@ -549,7 +569,7 @@ func upsertCreatingConvertedDefinition(ctx context.Context, retry bool, row *mod
 		if !retry {
 			return tx.Table(constants.TemplateDefinitionTableName).Create(row).Error
 		}
-		return checkConvertUpdate(retryableConvert(tx).Table(constants.TemplateDefinitionTableName).
+		return checkConvertUpdate(retryableConvertWithLease(tx, lease).Table(constants.TemplateDefinitionTableName).
 			Where("template_id = ?", row.TemplateID).
 			Updates(map[string]any{
 				"status":                        StatusCreating,
@@ -557,6 +577,7 @@ func upsertCreatingConvertedDefinition(ctx context.Context, retry bool, row *mod
 				"request_json":                  row.RequestJSON,
 				"storage_backend":               row.StorageBackend,
 				"origin_node_id":                row.OriginNodeID,
+				"display_name":                  row.DisplayName,
 				"rootfs_artifact_id":            row.RootfsArtifactID,
 				"origin_host_facts_json":        row.OriginHostFactsJSON,
 				"rootfs_size_bytes_at_snapshot": row.RootfsSizeBytesAtSnapshot,
@@ -573,6 +594,10 @@ func upsertCreatingConvertedDefinition(ctx context.Context, retry bool, row *mod
 }
 
 func upsertCreatingConvertedSnapshot(ctx context.Context, retry bool, row *models.SnapshotRecord) error {
+	return upsertCreatingConvertedSnapshotWithLease(ctx, retry, row, convertLease)
+}
+
+func upsertCreatingConvertedSnapshotWithLease(ctx context.Context, retry bool, row *models.SnapshotRecord, lease time.Duration) error {
 	err := store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := lockAndMarkConvertedArtifactInTx(ctx, tx, row.RootfsArtifactID, row.InstanceType, row.RequestJSON); err != nil {
 			return err
@@ -581,7 +606,7 @@ func upsertCreatingConvertedSnapshot(ctx context.Context, retry bool, row *model
 		if !retry {
 			return tx.Table(constants.SnapshotTableName).Create(row).Error
 		}
-		q := retryableConvert(tx).Table(constants.SnapshotTableName).Where("snapshot_id = ?", row.SnapshotID)
+		q := retryableConvertWithLease(tx, lease).Table(constants.SnapshotTableName).Where("snapshot_id = ?", row.SnapshotID)
 		return checkConvertUpdate(q.Updates(map[string]any{
 			"updated_at":                    row.UpdatedAt,
 			"status":                        StatusCreating,
@@ -592,8 +617,11 @@ func upsertCreatingConvertedSnapshot(ctx context.Context, retry bool, row *model
 			"origin_node_ip":                row.OriginNodeIP,
 			"origin_machine_type":           row.OriginMachineType,
 			"origin_host_facts_json":        row.OriginHostFactsJSON,
+			"display_name":                  row.DisplayName,
 			"rootfs_artifact_id":            row.RootfsArtifactID,
 			"rootfs_size_bytes_at_snapshot": row.RootfsSizeBytesAtSnapshot,
+			"mode":                          row.Mode,
+			"rootfs_capture":                row.RootfsCapture,
 			"remote_status":                 constants.RemoteStatusPending,
 			"expires_at":                    nil,
 		}))
@@ -608,10 +636,25 @@ func upsertCreatingConvertedSnapshot(ctx context.Context, retry bool, row *model
 }
 
 func convertAttemptExpired(updatedAt time.Time) bool {
+	return convertAttemptExpiredWithLease(updatedAt, convertLease)
+}
+
+func convertAttemptExpiredWithLease(updatedAt time.Time, lease time.Duration) bool {
 	if updatedAt.IsZero() {
 		return false
 	}
-	return updatedAt.Before(time.Now().Add(-convertLease))
+	return updatedAt.Before(time.Now().Add(-lease))
+}
+
+// registerConvertedLocality publishes ready replicas to the scheduler-facing
+// locality caches so a freshly converted object is usable without restarting
+// CubeMaster (EO3: manual registration left snapshot locality missing).
+func registerConvertedLocality(id string, replicas []ReplicaStatus) {
+	if id == "" {
+		return
+	}
+	setTemplateLocalityCache(id, replicas)
+	registerReadyTemplateReplicas(id, replicas)
 }
 
 func sameConvertedRequestJSON(left, right string) bool {
