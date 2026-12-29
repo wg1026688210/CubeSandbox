@@ -1,4 +1,5 @@
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -16,8 +17,9 @@ from inventory import annotate_inventory, load_inventory
 from source_builder import build_source_json
 from validate import validate_bundle
 
-sys.path.insert(0, str(H.STUB_DIR))
-import fsck_gate as stub_fsck  # noqa: E402
+_spec = importlib.util.spec_from_file_location("fsck_gate_stub", Path(H.STUB_DIR) / "fsck_gate.py")
+stub_fsck = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(stub_fsck)
 
 EXPORTS = Path("/home/wgcn007/migration-e2e/exports")
 MIRROR_BUCKET = EXPORTS / "_s3-mirror" / "cube-s3lvol"
