@@ -289,6 +289,9 @@ Master 超时：`CUBEMASTER_OFFLINE_CONVERT_TIMEOUT`（duration 或秒，默认 
   未接受的 lossy repaired 在 strict 下失败；把 lossy case 强行改成 ready 会被 validate 报错拒绝。
 - 导入端（Master/Cubelet）对 `source.json.fsck.lossy=true && accepted_lossy!=true` 一律拒绝（错误含
   `lossy`/`accepted_lossy`）。
+- 注意：`lossy` 判定以 e2fsck 输出中的清理/搬迁迹象为准，**偏保守**。例如 stale journal inode 的
+  `Clear? yes`（S1/S3 实测）也可能触发 `lossy=true`，但磁盘目录树仍完整；请查看 `fsck.json.lossy_reasons`
+  与 `fsck-logs/`，必要时用 `debugfs` 抽查磁盘文件。确认文件完整后仍可显式 `--accept-lossy-repair`。
 
 ### 4.2 显式接受风险：`--accept-lossy-repair`
 
@@ -363,7 +366,8 @@ python3 tools/cubemigrate/cubemigrate.py export ... --accept-lossy-repair
 
 ### 6.2 单机 / 多节点 / 跨节点前提
 
-- **单机**：T7b 已真实通过（导出→fsck→导入→创建/恢复→verify；0.9.1 新构建）。
+- **单机**：T7b/T10 已真实通过（导出→fsck→导入→创建/恢复→verify；0.9.1 新构建含 T9 硬化；
+  T10 中使用 `--accept-lossy-repair` 的 8/8 导入与 `verify --check-download` 8/8 PASS）。
 - **多节点 / 跨节点**（生产前必须在真实集群验证）：
   - **每个目标节点**都需：cubestor 健康；`offline_source_root` 下可读 bundle（共享存储或逐节点分发）；
     所需 4 项旧组件版本已复制到 `/data/cubelet/root/component_versions`；`ops.py preflight --node N` PASS。
@@ -393,6 +397,7 @@ python3 tools/cubemigrate/cubemigrate.py export ... --accept-lossy-repair
 | `validate --strict` 失败 | 检查所有 case 是否 ready（quarantined/failed 会失败）、是否有 accepted lossy warning；`--fast` 只跳过 >16MiB 文件 sha，不能与 `--strict` 同用 |
 | `preflight` `component_versions` FAIL | 按输出清单从旧安装包复制组件版本目录到目标节点 `/data/cubelet/root/component_versions/<comp>/<ver>` |
 | `preflight` `offline_source_root` WARN 缺包 | 把 bundle 的 `cases/` 目录放到 `offline_source_root/<bundle_name>/cases/` 或 `offline_source_root/cases/`，确保路径安全/非 symlink |
+| 全新 v0.9.1 上 `preflight`/`prepare-artifact` 报缺 `/data/cubelet/storage/cubestor/packages` | 先 `sudo mkdir -p /data/cubelet/storage/cubestor/packages`（并确保 Cublet 可写/权限正确），再重跑 preflight（T10 实测首次需手工创建该目录） |
 | `cubemastercli convert` 报 `fsck.rootfs must be clean or repaired` | case 是 quarantined/failed；重新导出或显式接受 lossy（仍受 lossy 规则约束） |
 | 报 `lossy ... accepted_lossy` | 导出 bundle 未接受 lossy；重建源对象或重新导出加 `--accept-lossy-repair` |
 | `artifact ... not pre-provisioned` / `not ready` / `downloadable` | 先 `ops.py prepare-artifact --execute`；确认 DB 行 READY/未软删、`artifact_url`、`download_token`、`master_node_ip` 正常 |
