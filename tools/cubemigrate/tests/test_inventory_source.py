@@ -96,8 +96,80 @@ class TestInventory(unittest.TestCase):
         with self.assertRaisesRegex(MigrateError, "no inventory source"):
             run_inventory(cfg)
 
+    def test_inventory_redacts_secrets_by_default(self):
+        raw = {
+            "templates": [{
+                "template_id": "tpl-a", "status": "READY", "kind": "template",
+                "request_json": json.dumps({
+                    "annotations": {
+                        "cube.master.rootfs.artifact.token": "old-tok-12345",
+                        "cube.master.rootfs.artifact.url":
+                            "http://old/cube/template/artifact/download?artifact_id=rfs-a&token=old-tok-12345",
+                    },
+                    "containers": [{"image": {"annotations": {
+                        "cube.master.rootfs.artifact.token": "old-tok-12345"}}}],
+                }),
+            }],
+            "snapshots": [], "pause_snapshots": [], "replicas": [],
+            "artifacts": [{
+                "artifact_id": "rfs-a", "download_token": "old-tok-12345",
+                "artifact_url":
+                    "http://minio/cube-volumes/rfs-a.ext4?X-Amz-Signature=sig-abc-123456&X-Amz-Credential=cred-xyz&X-Amz-Security-Token=sec-abc",
+            }],
+            "placements": [],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "inv.json"
+            p.write_text(json.dumps(raw))
+            cfg = H.make_config({"inventory_json": str(p)})
+            out = run_inventory(cfg)
+            self.assertTrue(out["redaction"]["applied"])
+            # redaction must keep embedded request_json parseable
+            self.assertTrue(json.loads(out["templates"][0]["request_json"]))
+            text = json.dumps(out)
+            for secret in ("old-tok-12345", "sig-abc-123456", "cred-xyz", "sec-abc"):
+                self.assertNotIn(secret, text)
+            raw_out = run_inventory(cfg, redact=False)
+            self.assertFalse(raw_out["redaction"]["applied"])
+            raw_text = json.dumps(raw_out)
+            self.assertIn("old-tok-12345", raw_text)
+            self.assertIn("sig-abc-123456", raw_text)
+            # unredacted output still parses/export-usable shape
+            self.assertEqual(raw_out["templates"][0]["source_kind"], "template")
+
 
 class TestS3lvolClient(unittest.TestCase):
+    def test_list_exports_parses_json_string(self):
+        reply = json.dumps([
+            {"lvs_name": "rcow-1", "snapshot": "tpl-tpl-a-rootfs",
+             "export_uuid": "u1", "layout": "ref"},
+            {"lvs_name": "rcow-1", "snapshot": "s3-meta-tpl-a-snap",
+             "export_uuid": "u2", "layout": "dense"},
+        ])
+        methods = []
+
+        def rpc_fn(method, params):
+            methods.append(method)
+            if method == "rcow_get_exports":
+                return reply
+            raise AssertionError(method)
+
+        client = S3lvolClient(rpc_fn=rpc_fn)
+        exports = client.list_exports()
+        self.assertIsInstance(exports, list)
+        self.assertEqual(len(exports), 2)
+        self.assertEqual(client.find_export_uuid("tpl-tpl-a-rootfs", exports=exports), "u1")
+        self.assertEqual(client.ensure_export("tpl-tpl-a-rootfs", exports=exports), "u1")
+        self.assertNotIn("rcow_export_snapshot", methods)
+
+    def test_list_exports_parses_dict_envelope_string(self):
+        reply = json.dumps({"exports": [{"snapshot": "vol-a", "export_uuid": "u-a"}]})
+        client = S3lvolClient(rpc_fn=lambda m, p: reply)
+        self.assertEqual(client.find_export_uuid("vol-a"), "u-a")
+        client2 = S3lvolClient(rpc_fn=lambda m, p: {"exports": [
+            {"snapshot": "vol-b", "export_uuid": "u-b"}]})
+        self.assertEqual(client2.find_export_uuid("vol-b"), "u-b")
+
     def test_ensure_export_existing_and_poll(self):
         methods = []
 

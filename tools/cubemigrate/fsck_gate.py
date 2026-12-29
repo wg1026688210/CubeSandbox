@@ -29,6 +29,31 @@ _EXT_SUPERBLOCK_OFFSET = 1024
 _EXT_MAGIC_OFFSET = _EXT_SUPERBLOCK_OFFSET + 56  # s_magic
 _EXT_MAGIC = 0xEF53
 
+# Outputs from e2fsck -fy that mean the repair discarded or relocated data
+# (directories moved to lost+found, salvaged blocks, cleared entries).  A
+# structure-clean "repaired" filesystem with these markers is not data-safe.
+_LOSSY_PATTERNS = (
+    (re.compile(r"Unconnected directory inode", re.I),
+     "unconnected directory moved to lost+found"),
+    (re.compile(r"Connect to /lost\+found\?\s*yes", re.I),
+     "directory connected to /lost+found"),
+    (re.compile(r"lost\+found", re.I), "lost+found referenced"),
+    (re.compile(r"Salvage\?\s*yes", re.I), "corrupted directory salvaged"),
+    (re.compile(r"\bRelocating\b", re.I), "block/inode relocated"),
+    (re.compile(r"directory corrupted", re.I), "directory corrupted"),
+    (re.compile(r"\bClear\?\s*yes\b", re.I), "e2fsck cleared damaged entry/inode"),
+)
+
+
+def detect_lossy_reasons(text):
+    """Return human-readable reasons when e2fsck output indicates data loss."""
+    reasons = []
+    text = text or ""
+    for pattern, reason in _LOSSY_PATTERNS:
+        if pattern.search(text) and reason not in reasons:
+            reasons.append(reason)
+    return reasons
+
 
 def find_e2fsck():
     """Return an executable path for e2fsck/fsck.ext4, or None.
@@ -181,7 +206,8 @@ def _emit_log(log_dir, raw_path, text, max_log_bytes):
         return f"[log file write failed: {exc}] {tail}"
 
 
-def _make_record(status, before, after, repaired, sha_before, sha_after, log_text, log_dir, raw_path, max_log_bytes):
+def _make_record(status, before, after, repaired, sha_before, sha_after, log_text, log_dir, raw_path, max_log_bytes,
+                 lossy=False, lossy_reasons=None):
     log_value = _emit_log(log_dir, raw_path, log_text, max_log_bytes)
     return {
         "status": status,
@@ -192,6 +218,8 @@ def _make_record(status, before, after, repaired, sha_before, sha_after, log_tex
         "sha256_after": sha_after,
         "tool": TOOL_NAME,
         "log": log_value,
+        "lossy": bool(lossy),
+        "lossy_reasons": list(lossy_reasons or []),
     }
 
 
@@ -207,7 +235,8 @@ def check_and_repair(raw_path, mode="auto", log_dir=None, max_log_bytes=DEFAULT_
         path = ""
     chunks = []
 
-    def finish(status, before, after, repaired, sha_before, sha_after):
+    def finish(status, before, after, repaired, sha_before, sha_after,
+               lossy=False, lossy_reasons=None):
         return _make_record(
             status,
             before,
@@ -219,6 +248,8 @@ def check_and_repair(raw_path, mode="auto", log_dir=None, max_log_bytes=DEFAULT_
             log_dir,
             path or "rootfs.raw",
             max_log_bytes,
+            lossy=lossy,
+            lossy_reasons=lossy_reasons,
         )
 
     def fail(reason, sha_before=""):
@@ -274,13 +305,16 @@ def check_and_repair(raw_path, mode="auto", log_dir=None, max_log_bytes=DEFAULT_
         chunks.append("result: clean (no repair needed)")
         return finish("clean", before, None, False, sha_before, sha_before)
 
+    before_lossy = detect_lossy_reasons(before_out)
     if mode == "never":
         chunks.append("result: quarantined (mode=never, errors present, not repaired)")
-        return finish("quarantined", before, None, False, sha_before, sha_before)
+        return finish("quarantined", before, None, False, sha_before, sha_before,
+                      lossy=bool(before_lossy), lossy_reasons=before_lossy)
 
     if mode == "strict":
         chunks.append("result: failed (mode=strict, errors present, repair forbidden)")
-        return finish("failed", before, None, False, sha_before, sha_before)
+        return finish("failed", before, None, False, sha_before, sha_before,
+                      lossy=bool(before_lossy), lossy_reasons=before_lossy)
 
     # mode == "auto": attempt non-interactive repair, then re-check.
     repair_rc, repair_out = run_step(["-fy"])
@@ -293,12 +327,17 @@ def check_and_repair(raw_path, mode="auto", log_dir=None, max_log_bytes=DEFAULT_
         chunks.append(f"cannot re-hash raw_path after repair: {exc}")
         sha_after = ""
 
+    lossy_reasons = detect_lossy_reasons("\n".join([before_out, repair_out]))
     if after_rc == 0:
         chunks.append("result: repaired (re-check clean)")
-        return finish("repaired", before, after, True, sha_before, sha_after)
+        if lossy_reasons:
+            chunks.append("lossy: possible data loss detected: " + "; ".join(lossy_reasons))
+        return finish("repaired", before, after, True, sha_before, sha_after,
+                      lossy=bool(lossy_reasons), lossy_reasons=lossy_reasons)
 
     chunks.append("result: quarantined (repair attempted, re-check still reports errors)")
-    return finish("quarantined", before, after, False, sha_before, sha_after)
+    return finish("quarantined", before, after, False, sha_before, sha_after,
+                  lossy=bool(lossy_reasons), lossy_reasons=lossy_reasons)
 
 
 def _is_sha(value):
@@ -343,6 +382,15 @@ def validate_fsck_record(record):
         return False, "fsck sha256 fields must be strings"
     if not isinstance(record.get("log"), str):
         return False, "fsck log field must be a string"
+    lossy = record.get("lossy", False)
+    if not isinstance(lossy, bool):
+        return False, "fsck lossy flag is not boolean"
+    reasons = record.get("lossy_reasons", [])
+    if not isinstance(reasons, list) or any(not isinstance(r, str) for r in reasons):
+        return False, "fsck lossy_reasons must be a list of strings"
+    accepted_lossy = record.get("accepted_lossy", False)
+    if not isinstance(accepted_lossy, bool):
+        return False, "fsck accepted_lossy flag is not boolean"
 
     if status in ("quarantined", "failed"):
         return False, f"rootfs fsck status is {status}: {before['summary']}"
@@ -359,6 +407,10 @@ def validate_fsck_record(record):
             return False, "clean record must not carry an after block"
         if sha_before != sha_after:
             return False, "clean record sha256 changed without repair"
+        if lossy:
+            return False, "clean record must not be marked lossy"
+        if accepted_lossy:
+            return False, "clean record must not be marked accepted_lossy"
         return True, "clean"
 
     # status == "repaired"
@@ -370,4 +422,15 @@ def validate_fsck_record(record):
         return False, "repaired record missing after block"
     if after["rc"] != 0:
         return False, "repaired record after rc is not 0"
+    if sha_before == sha_after:
+        return False, "repaired record sha256 did not change"
+    if lossy:
+        detail = "; ".join(reasons) or "e2fsck output indicates data loss"
+        if not accepted_lossy:
+            return False, (
+                f"repaired rootfs is lossy (possible data loss: {detail}); "
+                "quarantine/rebuild or re-export with --accept-lossy-repair")
+        return True, f"repaired (lossy accepted: {detail})"
+    if accepted_lossy:
+        return False, "repaired record accepted_lossy=true but lossy is false"
     return True, "repaired"

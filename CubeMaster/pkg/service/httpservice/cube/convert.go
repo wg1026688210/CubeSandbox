@@ -7,6 +7,8 @@ package cube
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -28,7 +30,30 @@ var (
 	convertOfflineSnapshotFn = templatecenter.ConvertOfflineSnapshot
 )
 
-const maxOfflineManifestBodyBytes = 4 << 20
+const (
+	maxOfflineManifestBodyBytes = 4 << 20
+	maxConvertRequestBodyBytes  = maxOfflineManifestBodyBytes + 1<<20
+)
+
+// readConvertRequestBody caps the request body while reading so an oversized
+// source_manifest is rejected before the whole payload is buffered.
+func readConvertRequestBody(r *http.Request) (*convertBackendRequest, error) {
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxConvertRequestBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxConvertRequestBodyBytes {
+		return nil, fmt.Errorf("request body exceeds %d bytes", maxConvertRequestBodyBytes)
+	}
+	body := &convertBackendRequest{}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return body, nil
+	}
+	if err := json.Unmarshal(data, body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
 
 type convertBackendRequest struct {
 	TemplateID           string          `json:"template_id,omitempty"`
@@ -72,8 +97,8 @@ func maxConvertTimeout(base time.Duration) time.Duration {
 }
 
 func convertTemplate(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
-	body := &convertBackendRequest{}
-	if err := common.GetBodyReq(r, body); err != nil {
+	body, err := readConvertRequestBody(r)
+	if err != nil {
 		return convertResponse(errorcode.ErrorCode_MasterParamsError, err.Error(), nil)
 	}
 	sourceID := strings.TrimSpace(body.TemplateID)
@@ -116,8 +141,8 @@ func convertTemplate(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 }
 
 func convertSnapshot(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
-	body := &convertBackendRequest{}
-	if err := common.GetBodyReq(r, body); err != nil {
+	body, err := readConvertRequestBody(r)
+	if err != nil {
 		return convertResponse(errorcode.ErrorCode_MasterParamsError, err.Error(), nil)
 	}
 	sourceID := strings.TrimSpace(body.SnapshotID)

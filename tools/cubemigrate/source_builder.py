@@ -191,9 +191,15 @@ def build_source_json(*, row, source_kind, source_table, replicas, artifact_row,
         "rootfs": str(fsck_summary.get("rootfs") or ""),
         "before": str(fsck_summary.get("before") or ""),
         "after": str(fsck_summary.get("after") or ""),
+        "lossy": bool(fsck_summary.get("lossy", False)),
+        "accepted_lossy": bool(fsck_summary.get("accepted_lossy", False)),
     }
     if fsck["rootfs"] not in ("clean", "repaired", "quarantined", "failed"):
         raise MigrateError(f"invalid fsck.rootfs status: {fsck['rootfs']!r}")
+    if fsck["accepted_lossy"] and not fsck["lossy"]:
+        raise MigrateError("fsck accepted_lossy=true requires lossy=true")
+    if fsck["lossy"]:
+        fsck["lossy_reasons"] = [str(x) for x in (fsck_summary.get("lossy_reasons") or [])]
 
     if isinstance(source_db, str):
         try:

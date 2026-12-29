@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 )
@@ -381,7 +382,9 @@ type offlineSourceManifest struct {
 	ComponentVersions map[string]string `json:"component_versions"`
 	EnvdInitHash      string            `json:"envd_init_hash"`
 	Fsck              struct {
-		Rootfs string `json:"rootfs"`
+		Rootfs        string `json:"rootfs"`
+		Lossy         bool   `json:"lossy,omitempty"`
+		AcceptedLossy bool   `json:"accepted_lossy,omitempty"`
 	} `json:"fsck"`
 }
 
@@ -439,6 +442,9 @@ func convertOfflinePackage(ctx context.Context, sourcePackage, targetBackend, ta
 	kind, err := validateOfflineSourceManifest(manifest, pkgDir)
 	if err != nil {
 		return nil, err
+	}
+	if manifest.Fsck.Lossy && manifest.Fsck.AcceptedLossy {
+		log.G(ctx).Warnf("offline convert %s: accepting lossy repaired rootfs (possible data loss)", manifest.SourceID)
 	}
 	if strings.TrimSpace(manifest.SourceID) == targetID {
 		return nil, errors.New("target_id must differ from source_id")
@@ -711,6 +717,12 @@ func validateOfflineSourceManifest(manifest *offlineSourceManifest, pkgDir strin
 	fsckRootfs := strings.ToLower(strings.TrimSpace(manifest.Fsck.Rootfs))
 	if fsckRootfs != "clean" && fsckRootfs != "repaired" {
 		return "", fmt.Errorf("offline source fsck.rootfs %q is not clean or repaired", manifest.Fsck.Rootfs)
+	}
+	if manifest.Fsck.Lossy && !manifest.Fsck.AcceptedLossy {
+		return "", errors.New("offline source fsck repair is lossy (possible data loss) and accepted_lossy is not true; rebuild the source or re-export with --accept-lossy-repair")
+	}
+	if manifest.Fsck.AcceptedLossy && !manifest.Fsck.Lossy {
+		return "", errors.New("offline source fsck accepted_lossy=true requires lossy=true")
 	}
 	if err := validateOfflineComponents(manifest.ComponentVersions); err != nil {
 		return "", err

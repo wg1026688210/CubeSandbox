@@ -990,6 +990,24 @@ func TestConvertOfflineTemplatePublishesV0AndKeepsSourceReadOnly(t *testing.T) {
 	require.Equal(t, before, hashOfflineTree(t, pkgDir), "source package must stay unmodified")
 }
 
+func TestConvertOfflineAcceptsExplicitLossyRepair(t *testing.T) {
+	ops, _, offlineRoot := newOfflineTestEnv(t)
+	key := "cases/tpl-src0000000000000002"
+	target := "tpl-dst0000000000000002"
+	_, _ = writeOfflineTestPackage(t, offlineRoot, offlineTestPackage{
+		Key: key,
+		Mutate: func(m map[string]any) {
+			m["fsck"] = map[string]any{
+				"rootfs": "repaired", "lossy": true, "accepted_lossy": true,
+			}
+		},
+	})
+	got, err := ConvertOfflinePackage(context.Background(), key, "cubestor", target, "")
+	require.NoError(t, err)
+	require.Equal(t, target, got.SnapshotID)
+	require.NotEmpty(t, ops.imported)
+}
+
 func TestConvertOfflineSnapshotPublishesV1(t *testing.T) {
 	ops, _, offlineRoot := newOfflineTestEnv(t)
 	key := "bundles/b1/cases/snap-src0000000000000001"
@@ -1168,6 +1186,12 @@ func TestConvertOfflineRejectsInvalidManifest(t *testing.T) {
 		{name: "fsck quarantined", mutate: func(m map[string]any) { m["fsck"] = map[string]any{"rootfs": "quarantined"} }, wantErr: "fsck"},
 		{name: "fsck failed", mutate: func(m map[string]any) { m["fsck"] = map[string]any{"rootfs": "failed"} }, wantErr: "fsck"},
 		{name: "fsck missing", mutate: func(m map[string]any) { delete(m, "fsck") }, wantErr: "fsck"},
+		{name: "fsck lossy not accepted", mutate: func(m map[string]any) {
+			m["fsck"] = map[string]any{"rootfs": "repaired", "lossy": true}
+		}, wantErr: "lossy"},
+		{name: "fsck accepted_lossy without lossy", mutate: func(m map[string]any) {
+			m["fsck"] = map[string]any{"rootfs": "repaired", "accepted_lossy": true}
+		}, wantErr: "lossy"},
 		{name: "missing component", mutate: func(m map[string]any) { delete(components(m), "cube-shim") }, wantErr: "component_versions"},
 		{name: "empty component", mutate: func(m map[string]any) { components(m)["cube-image"] = " " }, wantErr: "component_versions"},
 		{name: "components missing", mutate: func(m map[string]any) { delete(m, "component_versions") }, wantErr: "component_versions"},

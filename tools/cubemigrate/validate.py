@@ -15,6 +15,7 @@ CASE_STATUSES = {"ready", "quarantined", "failed"}
 FSCK_STATUSES = {"clean", "repaired", "quarantined", "failed"}
 EXPECTED_TABLE = {"template": "t_cube_template_definition",
                   "runtime_snapshot": "t_cube_snapshot"}
+FAST_HASH_SKIP_BYTES = 16 * 1024 * 1024
 
 
 class Result:
@@ -114,12 +115,49 @@ def _validate_fsck_json(fsck, entry, case_dir, res, fsck_module, actual_rootfs_s
         res.err("fsck.json status=clean but repaired=true")
     if not isinstance(fsck.get("tool"), str) or not fsck["tool"].strip():
         res.err("fsck.json tool must be a non-empty string")
+    lossy = fsck.get("lossy", False)
+    if not isinstance(lossy, bool):
+        res.err("fsck.json lossy must be a boolean")
+        lossy = False
+    accepted_lossy = fsck.get("accepted_lossy", False)
+    if not isinstance(accepted_lossy, bool):
+        res.err("fsck.json accepted_lossy must be a boolean")
+        accepted_lossy = False
+    reasons = fsck.get("lossy_reasons", [])
+    if not isinstance(reasons, list) or any(not isinstance(x, str) for x in reasons):
+        res.err("fsck.json lossy_reasons must be a list of strings")
+        reasons = []
+    if status == "repaired" and fsck.get("sha256_before") == fsck.get("sha256_after"):
+        res.err("fsck.json status=repaired but sha256_before == sha256_after")
+    if status == "clean" and (lossy or accepted_lossy):
+        res.err("fsck.json status=clean must not set lossy/accepted_lossy")
+    if status == "repaired":
+        if accepted_lossy and not lossy:
+            res.err("fsck.json accepted_lossy=true requires lossy=true")
+        if lossy:
+            detail = "; ".join(reasons) or "e2fsck lost+found/salvage/clear detected"
+            if accepted_lossy:
+                res.warn(f"{entry.get('source_id')}: fsck repaired rootfs accepted with "
+                         f"possible data loss (lossy: {detail}); rebuild recommended")
+            else:
+                if entry.get("status") == "ready":
+                    res.err(f"{entry.get('source_id')}: ready case has lossy repaired rootfs "
+                            "(lossy=true, accepted_lossy=false); must quarantine or rebuild")
+                elif entry.get("status") != "quarantined":
+                    res.err(f"{entry.get('source_id')}: lossy repaired rootfs must be "
+                            "quarantined unless accepted_lossy=true")
 
     entry_status = entry.get("status")
     if entry_status == "ready" and status not in ("clean", "repaired"):
         res.err(f"case status=ready requires fsck clean/repaired, got {status!r}")
-    elif entry_status == "quarantined" and status != "quarantined":
-        res.err(f"case status=quarantined requires fsck status=quarantined, got {status!r}")
+    elif entry_status == "ready" and status == "repaired" and lossy and not accepted_lossy:
+        res.err("ready case requires lossy repaired fsck to be quarantined or accepted")
+    elif entry_status == "quarantined":
+        ok_quarantine = status == "quarantined" or (
+            status == "repaired" and lossy and not accepted_lossy)
+        if not ok_quarantine:
+            res.err(f"case status=quarantined requires fsck status=quarantined "
+                    f"or lossy repaired without acceptance, got {status!r}")
     elif entry_status == "failed" and status != "failed":
         res.err(f"case status=failed requires fsck status=failed, got {status!r}")
 
@@ -131,14 +169,17 @@ def _validate_fsck_json(fsck, entry, case_dir, res, fsck_module, actual_rootfs_s
             except Exception as exc:
                 good, reason = False, f"validate_fsck_record raised: {exc}"
             if not good:
-                if status in ("clean", "repaired"):
+                if status == "repaired" and lossy and not accepted_lossy and \
+                        entry_status == "quarantined":
+                    pass
+                elif status in ("clean", "repaired"):
                     res.err(f"fsck_gate.validate_fsck_record rejected fsck.json: {reason}")
                 else:
                     res.warn(f"fsck_gate.validate_fsck_record note: {reason}")
-    return status
+    return status, lossy, accepted_lossy
 
 
-def _validate_case(bundle, entry, res, fsck_module, strict, seen_ids):
+def _validate_case(bundle, entry, res, fsck_module, strict, seen_ids, fast=False):
     sid = entry.get("source_id")
     if not isinstance(sid, str) or not safe_id(sid):
         res.err(f"invalid case source_id: {sid!r}")
@@ -212,6 +253,8 @@ def _validate_case(bundle, entry, res, fsck_module, strict, seen_ids):
         if not isinstance(meta, dict) or meta.get("size") != fst.st_size:
             res.err(f"{sid}: size mismatch for {rel}")
             continue
+        if fast and fst.st_size > FAST_HASH_SKIP_BYTES:
+            continue
         actual_sha = sha256_file(p)
         if meta.get("sha256") != actual_sha:
             res.err(f"{sid}: sha256 mismatch for {rel}")
@@ -236,7 +279,7 @@ def _validate_case(bundle, entry, res, fsck_module, strict, seen_ids):
         if fst.st_size <= 0 or fst.st_size % 4096 != 0:
             res.err(f"{sid}: {p.name} size {fst.st_size} must be >0 and 4096-aligned")
         sizes[label] = fst.st_size
-    if "rootfs" in sizes and (case_dir / "rootfs.raw").is_file():
+    if "rootfs" in sizes and (case_dir / "rootfs.raw").is_file() and not fast:
         actual_rootfs_sha = sha256_file(rootfs_p)
     else:
         actual_rootfs_sha = None
@@ -245,9 +288,13 @@ def _validate_case(bundle, entry, res, fsck_module, strict, seen_ids):
     fsck = _load_json_file(case_dir / "fsck.json", res, f"{sid} fsck.json") \
         if (case_dir / "fsck.json").exists() or (case_dir / "fsck.json").is_symlink() else None
     fsck_status = None
+    fsck_lossy = False
+    fsck_accepted_lossy = False
     if fsck is not None:
-        fsck_status = _validate_fsck_json(fsck, entry, case_dir, res, fsck_module,
-                                         actual_rootfs_sha)
+        parsed_fsck = _validate_fsck_json(fsck, entry, case_dir, res, fsck_module,
+                                          actual_rootfs_sha)
+        if parsed_fsck is not None:
+            fsck_status, fsck_lossy, fsck_accepted_lossy = parsed_fsck
     if fsck_status is not None and fsck_ref.get("rootfs") != fsck_status:
         res.err(f"{sid}: bundle.json fsck.rootfs {fsck_ref.get('rootfs')!r} != fsck.json status {fsck_status!r}")
 
@@ -348,8 +395,31 @@ def _validate_case(bundle, entry, res, fsck_module, strict, seen_ids):
     src_fsck = source.get("fsck")
     if not isinstance(src_fsck, dict) or src_fsck.get("rootfs") not in FSCK_STATUSES:
         res.err(f"{sid}: source.json fsck.rootfs invalid")
-    elif fsck_status is not None and src_fsck.get("rootfs") != fsck_status:
-        res.err(f"{sid}: source.json fsck.rootfs != fsck.json status")
+        src_fsck = {}
+    else:
+        if fsck_status is not None and src_fsck.get("rootfs") != fsck_status:
+            res.err(f"{sid}: source.json fsck.rootfs != fsck.json status")
+    src_lossy = src_fsck.get("lossy", False)
+    src_accepted = src_fsck.get("accepted_lossy", False)
+    if not isinstance(src_lossy, bool):
+        res.err(f"{sid}: source.json fsck.lossy must be a boolean")
+        src_lossy = False
+    if not isinstance(src_accepted, bool):
+        res.err(f"{sid}: source.json fsck.accepted_lossy must be a boolean")
+        src_accepted = False
+    if fsck is not None:
+        if src_lossy != fsck_lossy:
+            res.err(f"{sid}: source.json fsck.lossy != fsck.json lossy")
+        if src_accepted != fsck_accepted_lossy:
+            res.err(f"{sid}: source.json fsck.accepted_lossy != fsck.json accepted_lossy")
+    if src_accepted and not src_lossy:
+        res.err(f"{sid}: source.json fsck.accepted_lossy=true requires lossy=true")
+    if status == "ready" and src_lossy and not src_accepted:
+        res.err(f"{sid}: ready case source.json fsck is lossy without accepted_lossy=true")
+    if src_fsck.get("lossy_reasons") is not None and (
+            not isinstance(src_fsck.get("lossy_reasons"), list) or
+            any(not isinstance(x, str) for x in src_fsck.get("lossy_reasons"))):
+        res.err(f"{sid}: source.json fsck.lossy_reasons must be a list of strings")
 
     if "source_db" in source and not isinstance(source["source_db"], dict):
         res.err(f"{sid}: source.json source_db must be an object")
@@ -387,9 +457,10 @@ def _validate_case(bundle, entry, res, fsck_module, strict, seen_ids):
                 if stat.S_ISLNK(ast.st_mode) or not stat.S_ISREG(ast.st_mode):
                     res.err(f"{sid}: artifact.ext4 must be regular non-symlink")
                 else:
-                    asha = sha256_file(art_file)
-                    if isinstance(art, dict) and art.get("sha256") != asha:
-                        res.err(f"{sid}: artifact.ext4 sha256 != source.json artifact.sha256")
+                    if not fast or ast.st_size <= FAST_HASH_SKIP_BYTES:
+                        asha = sha256_file(art_file)
+                        if isinstance(art, dict) and art.get("sha256") != asha:
+                            res.err(f"{sid}: artifact.ext4 sha256 != source.json artifact.sha256")
                     if isinstance(art, dict) and art.get("size_bytes") != ast.st_size:
                         res.err(f"{sid}: artifact.ext4 size != source.json artifact.size_bytes")
             except OSError:
@@ -411,17 +482,21 @@ def _validate_case(bundle, entry, res, fsck_module, strict, seen_ids):
                     if am.get("size_bytes") != art.get("size_bytes"):
                         res.err(f"{sid}: artifact-manifest size_bytes != source.json")
                 if art_file.exists():
-                    asha = sha256_file(art_file)
-                    if am.get("sha256") != asha:
-                        res.err(f"{sid}: artifact-manifest sha256 != artifact.ext4")
+                    if not fast or art_file.stat().st_size <= FAST_HASH_SKIP_BYTES:
+                        asha = sha256_file(art_file)
+                        if am.get("sha256") != asha:
+                            res.err(f"{sid}: artifact-manifest sha256 != artifact.ext4")
                     if am.get("size_bytes") != art_file.stat().st_size:
                         res.err(f"{sid}: artifact-manifest size_bytes != artifact.ext4")
     res.ok(f"{sid}: case structure validated")
 
 
 def validate_bundle(bundle_dir, strict=False, fsck_module=None,
-                    max_meta_bytes=DEFAULT_MAX_META_FILE_BYTES):
+                    max_meta_bytes=DEFAULT_MAX_META_FILE_BYTES, fast=False):
     res = Result()
+    if fast:
+        res.warn(f"fast mode: sha256 verification skipped for files larger than "
+                 f"{FAST_HASH_SKIP_BYTES} bytes (rootfs/memory/artifact)")
     bundle = Path(os.path.abspath(str(bundle_dir)))
     try:
         bst = os.lstat(bundle)
@@ -489,7 +564,7 @@ def validate_bundle(bundle_dir, strict=False, fsck_module=None,
             if sid in entries_by_id and entries_by_id[sid] != entry:
                 res.err(f"duplicate case entry for {sid}")
             entries_by_id[sid] = entry
-        _validate_case(bundle, entry, res, fsck_module, strict, seen_ids)
+        _validate_case(bundle, entry, res, fsck_module, strict, seen_ids, fast=fast)
         seen |= {sid} if isinstance(sid, str) else set()
 
     cases_dir = bundle / "cases"

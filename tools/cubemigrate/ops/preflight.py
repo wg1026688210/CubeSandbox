@@ -156,6 +156,11 @@ def run_preflight(bundle_dir, cfg, node=None, dry_run=False, db=None, runner=Non
                 ok, reason = fsck_gate.validate_fsck_record(rec)
                 if not ok:
                     bad_fsck.append(f"{sid}: {reason}")
+                elif rec.get("lossy"):
+                    reasons = "; ".join(rec.get("lossy_reasons") or []) or "e2fsck data-loss markers"
+                    warnings.append(
+                        f"{sid}: fsck repaired rootfs accepted with possible data loss "
+                        f"(lossy: {reasons}); rebuild recommended")
             except MigrateError as exc:
                 bad_fsck.append(f"{sid}: {exc}")
         report["cases"].append({

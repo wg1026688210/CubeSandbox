@@ -6,12 +6,15 @@ Pause snapshots are listed and marked not migratable.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 
-from common import MigrateError, read_json, safe_id
-from stores import S3lvolClient, redact_text
+from common import (
+    MigrateError, SECRET_KEY_RE, collect_secrets, read_json, redact_text, safe_id,
+)
+from stores import S3lvolClient
 
 SECTION_ALIASES = {
     "templates": ("templates", "t_cube_template_definition"),
@@ -54,6 +57,67 @@ SQL_QUERIES = {
     ),
     "placements": "SELECT * FROM t_cube_artifact_node_placement",
 }
+
+
+_EMBEDDED_SECRET_KEY_RE = re.compile(
+    r'(?i)\\?"[^"\\]*(?:token|password|secret|credential|authorization)[^"\\]*\\?"'
+    r'\s*:\s*\\?"([^"\\]{4,})')
+_QUERY_SECRET_RE = re.compile(
+    r'(?i)(?:token|password|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)'
+    r'=([^&\s"\\]+)')
+
+
+def _collect_inventory_secrets(value):
+    secrets = set()
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and SECRET_KEY_RE.search(k) and isinstance(v, str):
+                if v.strip() and v.strip() != "<redacted>":
+                    secrets.add(v.strip())
+            secrets |= _collect_inventory_secrets(v)
+    elif isinstance(value, list):
+        for item in value:
+            secrets |= _collect_inventory_secrets(item)
+    elif isinstance(value, str):
+        for row in ({"request_json": value},):
+            secrets |= collect_secrets([row])
+        for raw in (value, value.replace("\\u0026", "&")):
+            for m in _QUERY_SECRET_RE.finditer(raw):
+                secret = m.group(1).strip()
+                if len(secret) >= 4 and secret != "<redacted>":
+                    secrets.add(secret)
+            for m in _EMBEDDED_SECRET_KEY_RE.finditer(raw):
+                secret = m.group(1).strip()
+                if len(secret) >= 4 and secret != "<redacted>":
+                    secrets.add(secret)
+    return {x for x in secrets if isinstance(x, str) and len(x) >= 4 and x != "<redacted>"}
+
+
+def _scrub_inventory(value, secrets):
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if isinstance(k, str) and SECRET_KEY_RE.search(k):
+                out[k] = "<redacted>"
+            elif isinstance(k, str) and k == "artifact_url" and isinstance(v, str):
+                out[k] = redact_text(_scrub_inventory(v, secrets))
+            else:
+                out[k] = _scrub_inventory(v, secrets)
+        return out
+    if isinstance(value, list):
+        return [_scrub_inventory(v, secrets) for v in value]
+    if isinstance(value, str):
+        out = redact_text(value)
+        for secret in sorted(secrets, key=len, reverse=True):
+            out = out.replace(secret, "<redacted>")
+        return out
+    return value
+
+
+def redact_inventory(inv):
+    """Return a deep copy with old artifact tokens/URL secrets redacted."""
+    secrets = _collect_inventory_secrets(inv)
+    return _scrub_inventory(json.loads(json.dumps(inv)), secrets)
 
 
 def _normalize_list(value):
@@ -282,7 +346,7 @@ def annotate_inventory(inv):
     return out
 
 
-def run_inventory(cfg, query_fn=None, s3lvol_client=None):
+def run_inventory(cfg, query_fn=None, s3lvol_client=None, redact=True):
     inv_path = cfg.get("inventory_json")
     if inv_path:
         raw = load_inventory(inv_path)
@@ -311,7 +375,13 @@ def run_inventory(cfg, query_fn=None, s3lvol_client=None):
     elif "s3lvol" not in raw:
         raw["s3lvol"] = {"available": False, "error": "s3lvol socket not configured"}
 
-    return annotate_inventory(raw)
+    out = annotate_inventory(raw)
+    if redact:
+        out = redact_inventory(out)
+        out["redaction"] = {"applied": True}
+    else:
+        out["redaction"] = {"applied": False}
+    return out
 
 
 def main(argv=None):
@@ -320,10 +390,14 @@ def main(argv=None):
     p = argparse.ArgumentParser(description="inventory old 0.7.2 cluster")
     p.add_argument("--output", required=True)
     p.add_argument("--config", default=None)
+    p.add_argument("--no-redact", action="store_true",
+                   help="keep raw artifact tokens/URLs in inventory output (sensitive)")
     args = p.parse_args(argv)
     from config import load_config
     cfg = load_config(args.config)
-    inv = run_inventory(cfg)
+    if args.no_redact:
+        print("WARNING: --no-redact keeps raw artifact tokens/URLs; protect inventory output", file=sys.stderr)
+    inv = run_inventory(cfg, redact=not args.no_redact)
     if args.output == "-":
         json.dump(inv, sys.stdout, indent=2, ensure_ascii=False)
         sys.stdout.write("\n")

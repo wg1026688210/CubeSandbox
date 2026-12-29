@@ -142,14 +142,13 @@ class S3lvolClient:
         return self.rpc("rcow_get_lvstores")
 
     def list_exports(self):
-        return self.rpc("rcow_get_exports")
+        return _parse_exports(self.rpc("rcow_get_exports"))
 
     def find_export_uuid(self, snapshot_name, exports=None):
         if exports is None:
             exports = self.list_exports()
-        if isinstance(exports, dict):
-            exports = exports.get("exports") or []
-        for e in exports or []:
+        exports = _parse_exports(exports)
+        for e in exports:
             if isinstance(e, dict) and e.get("snapshot") == snapshot_name and e.get("export_uuid"):
                 return str(e["export_uuid"])
         return None
@@ -205,6 +204,33 @@ class S3lvolClient:
 
     def deactive_bdev(self, device_name):
         return self.rpc("rcow_deactive_bdev", {"device_name": device_name})
+
+
+def _parse_exports(res):
+    """Normalize rcow_get_exports replies (JSON string / dict envelope / list)."""
+    value = res
+    for _ in range(3):
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return []
+            try:
+                value = json.loads(text)
+            except ValueError:
+                return []
+            continue
+        if isinstance(value, dict):
+            for key in ("exports", "data", "result"):
+                if key in value:
+                    value = value[key]
+                    break
+            else:
+                return [value] if value.get("snapshot") or value.get("export_uuid") else []
+            continue
+        break
+    if isinstance(value, list):
+        return [e for e in value if isinstance(e, dict)]
+    return []
 
 
 def _extract_uuid(res):

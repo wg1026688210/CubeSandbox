@@ -28,6 +28,8 @@ import (
 	imagev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	snapshotv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"gorm.io/gorm"
 )
 
@@ -147,9 +149,11 @@ type OfflineSourceReplica struct {
 
 // OfflineSourceFsck is the rootfs fsck gate record.
 type OfflineSourceFsck struct {
-	Rootfs string `json:"rootfs"`
-	Before string `json:"before"`
-	After  string `json:"after"`
+	Rootfs        string `json:"rootfs"`
+	Before        string `json:"before"`
+	After         string `json:"after"`
+	Lossy         bool   `json:"lossy,omitempty"`
+	AcceptedLossy bool   `json:"accepted_lossy,omitempty"`
 }
 
 // OfflineConvertPlan is the dry-run summary of a validated offline import.
@@ -173,6 +177,23 @@ type OfflineConvertPlan struct {
 	RootfsSizeBytes     uint64            `json:"rootfs_size_bytes,omitempty"`
 	MemorySizeBytes     uint64            `json:"memory_size_bytes,omitempty"`
 	RequestJSON         string            `json:"request_json,omitempty"`
+}
+
+// offlineConvertRPCError maps Cubelet gRPC validation/state errors on the
+// offline path to 4xx-class Master errors instead of MasterInternalError.
+func offlineConvertRPCError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch status.Code(err) {
+	case codes.InvalidArgument, codes.FailedPrecondition:
+		return offlineInvalid("cubelet rejected offline package: %v", err)
+	case codes.AlreadyExists:
+		return offlineConflict("cubelet offline conversion already in progress: %v", err)
+	case codes.NotFound:
+		return offlineConflict("cubelet offline source package not found: %v", err)
+	}
+	return err
 }
 
 // OfflineConvertTimeout bounds Cubelet's offline package conversion. It can
@@ -328,6 +349,7 @@ func ConvertOfflineTemplate(ctx context.Context, req OfflineConvertRequest) (*Co
 	result := &ConvertResult{SourceID: sourceID, ID: newID, Backend: dst, NodeID: node.NodeID}
 	resp, err := convertPackageFn(ctx, node.NodeIP, offlineConvertRPC(packageKey, newID, dst, volName, imgAnn, req.SourceManifestSHA256))
 	if err != nil {
+		err = offlineConvertRPCError(err)
 		markConvertFailed(newID, row.UpdatedAt, err)
 		return result, err
 	}
@@ -478,6 +500,7 @@ func ConvertOfflineSnapshot(ctx context.Context, req OfflineConvertRequest) (*Co
 	result := &ConvertResult{SourceID: sourceID, ID: newID, Backend: dst, NodeID: node.NodeID}
 	resp, err := convertPackageFn(ctx, node.NodeIP, offlineConvertRPC(packageKey, newID, dst, volName, imgAnn, req.SourceManifestSHA256))
 	if err != nil {
+		err = offlineConvertRPCError(err)
 		markConvertFailed(newID, row.UpdatedAt, err)
 		return result, err
 	}
@@ -623,6 +646,15 @@ func validateOfflineManifestFields(m *OfflineSourceManifest, endpointKind, sourc
 		}
 		return offlineInvalid("fsck.rootfs must be clean or repaired, got %q", reason)
 	}
+	if m.Fsck.Lossy && !m.Fsck.AcceptedLossy {
+		return offlineInvalid("fsck rootfs repair is lossy (possible data loss) and accepted_lossy is not true; rebuild the source or re-export with --accept-lossy-repair")
+	}
+	if m.Fsck.AcceptedLossy && !m.Fsck.Lossy {
+		return offlineInvalid("fsck accepted_lossy=true requires lossy=true")
+	}
+	if m.Fsck.Lossy && m.Fsck.AcceptedLossy {
+		log.G(context.Background()).Warnf("offline convert %s: accepting lossy repaired rootfs (possible data loss)", sourceID)
+	}
 	if strings.TrimSpace(m.RootfsCapture) != "" {
 		return offlineInvalid("rootfs_capture must be empty, got %q", m.RootfsCapture)
 	}
@@ -748,6 +780,8 @@ func offlineArtifactManifest(m *OfflineSourceManifest) (artifactID, sha string, 
 		if sha == "" || size <= 0 {
 			return "", "", 0, offlineInvalid("artifact sha256 and size_bytes are required when artifact is present")
 		}
+	} else if artifactID != "" {
+		return "", "", 0, offlineInvalid("artifact block with sha256 and size_bytes is required when rootfs_artifact_id is set")
 	}
 	if artifactID != "" && !offlineSafeIDRe.MatchString(artifactID) {
 		return "", "", 0, offlineInvalid("rootfs_artifact_id %q is invalid", artifactID)
@@ -773,13 +807,14 @@ func validateOfflineArtifactRow(ctx context.Context, artifactID, manifestSHA str
 	if artifact.Status != ArtifactStatusReady {
 		return nil, offlineConflict("rootfs artifact %s is not ready (status=%s)", artifactID, artifact.Status)
 	}
-	if manifestSHA != "" {
-		if strings.TrimSpace(artifact.Ext4SHA256) == "" || !strings.EqualFold(strings.TrimSpace(artifact.Ext4SHA256), manifestSHA) {
-			return nil, offlineConflict("rootfs artifact %s sha256 does not match the manifest", artifactID)
-		}
-		if manifestSize > 0 && artifact.Ext4SizeBytes != manifestSize {
-			return nil, offlineConflict("rootfs artifact %s size does not match the manifest", artifactID)
-		}
+	if strings.TrimSpace(manifestSHA) == "" || manifestSize <= 0 {
+		return nil, offlineInvalid("artifact sha256 and size_bytes are required when rootfs_artifact_id is set")
+	}
+	if strings.TrimSpace(artifact.Ext4SHA256) == "" || !strings.EqualFold(strings.TrimSpace(artifact.Ext4SHA256), manifestSHA) {
+		return nil, offlineConflict("rootfs artifact %s sha256 does not match the manifest", artifactID)
+	}
+	if artifact.Ext4SizeBytes != manifestSize {
+		return nil, offlineConflict("rootfs artifact %s size does not match the manifest", artifactID)
 	}
 	baseURL := strings.TrimSpace(effectiveArtifactDownloadBaseURL("", &artifact))
 	if baseURL == "" || strings.TrimSpace(artifact.DownloadToken) == "" {
@@ -830,6 +865,16 @@ func rewriteOfflineConvertRequestJSON(raw, newID, backend, sharedImageVol, artif
 		ann[item.annotation] = want
 	}
 	req["annotations"] = ann
+
+	if labels, ok := req["labels"].(map[string]any); ok && labels != nil {
+		if _, exists := labels[constants.CubeAnnotationAppSnapshotTemplateID]; exists {
+			labels[constants.CubeAnnotationAppSnapshotTemplateID] = newID
+		}
+		delete(labels, constants.CubeAnnotationAppSnapshotTemplateAlias)
+		delete(labels, constants.CubeAnnotationJFSTemplateVariantID)
+		delete(labels, constants.CubeAnnotationJFSTemplateVariantPolicy)
+		req["labels"] = labels
+	}
 
 	containers, _ := req["containers"].([]any)
 	for _, rawContainer := range containers {

@@ -192,6 +192,49 @@ def _check_request_json(rj, source, target_id, artifact_id, checks):
              f"image.volume={ann.get('cube.master.rootfs.image.volume')!r} "
              f"expected {artifact_id!r}/img-{artifact_id}")
 
+    labels = obj.get("labels")
+    labels = labels if isinstance(labels, dict) else {}
+    label_problems = []
+    for key in ("cube.master.appsnapshot.template.alias",
+                "cube.master.jfs.template.variant.id",
+                "cube.master.jfs.template.variant.policy"):
+        if str(labels.get(key) or "").strip():
+            label_problems.append(f"{key}={labels.get(key)!r}")
+    tid_label = str(labels.get("cube.master.appsnapshot.template.id") or "").strip()
+    if tid_label and tid_label != target_id:
+        label_problems.append(
+            f"cube.master.appsnapshot.template.id={tid_label!r} != {target_id!r}")
+    _add(checks, "labels_clean", not label_problems,
+         "labels clean" if not label_problems else "stale labels: " + "; ".join(label_problems))
+
+    container_problems = []
+    for i, container in enumerate(obj.get("containers") or []):
+        if not isinstance(container, dict):
+            continue
+        image = container.get("image")
+        if not isinstance(image, dict):
+            continue
+        image_ann = image.get("annotations")
+        image_ann = image_ann if isinstance(image_ann, dict) else {}
+        for key in OLD_ARTIFACT_ANNOTATIONS:
+            if str(image_ann.get(key) or "").strip():
+                container_problems.append(f"containers[{i}].image.annotations.{key} stale")
+        cid = str(image_ann.get("cube.master.rootfs.artifact.id") or "").strip()
+        cvol = str(image_ann.get("cube.master.rootfs.image.volume") or "").strip()
+        media = str(image.get("storage_media") or "").strip()
+        if artifact_id and media == "ext4":
+            if cid != artifact_id or cvol != f"img-{artifact_id}":
+                container_problems.append(
+                    f"containers[{i}] artifact.id={cid!r} image.volume={cvol!r} "
+                    f"expected {artifact_id!r}/img-{artifact_id}")
+        elif cid or cvol:
+            container_problems.append(
+                f"containers[{i}] unexpected artifact annotations "
+                f"artifact.id={cid!r} image.volume={cvol!r}")
+    _add(checks, "container_annotations", not container_problems,
+         "container annotations clean" if not container_problems
+         else "; ".join(container_problems))
+
 
 def _check_replica(db, checks, target_id, source, row_artifact_id, node):
     rows = db.query(
@@ -441,6 +484,13 @@ def run_verify(bundle_dir, cfg, only=None, dry_run=False, db=None, runner=None,
         source = c["source"]
         target_id = c["target_id"]
         checks = []
+        src_fsck = source.get("fsck") if isinstance(source.get("fsck"), dict) else {}
+        if src_fsck.get("lossy"):
+            accepted = src_fsck.get("accepted_lossy") is True
+            reasons = "; ".join(src_fsck.get("lossy_reasons") or []) or "e2fsck data-loss markers"
+            _add(checks, "fsck_lossy_accepted", accepted,
+                 ("accepted lossy repaired rootfs (possible data loss: " + reasons + ")")
+                 if accepted else ("lossy repaired rootfs is not accepted: " + reasons))
         if dry_run:
             artifact_req = artifact_requirement(source, c["dir"])
             plan_vols = [f"tpl-{target_id}-rootfs", f"tpl-{target_id}-memory"]

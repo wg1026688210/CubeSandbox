@@ -21,6 +21,8 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	snapshotv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -70,6 +72,13 @@ func offlineTestRequestJSON() map[string]any {
 		"instance_type":      "cubebox",
 		"distribution_scope": []any{"old-node", "10.9.9.9"},
 		"annotations":        topAnn,
+		"labels": map[string]any{
+			constants.CubeAnnotationAppSnapshotTemplateID:    offlineTestSourceID,
+			constants.CubeAnnotationAppSnapshotTemplateAlias: "old-alias",
+			constants.CubeAnnotationJFSTemplateVariantID:     "tpl-old-hf1-x",
+			constants.CubeAnnotationJFSTemplateVariantPolicy: "strict",
+			"X-Caller": "keep-label",
+		},
 		"containers": []any{
 			map[string]any{"name": "sandbox", "image": map[string]any{"image": "rfs-old", "storage_media": "ext4", "annotations": containerAnn}},
 			map[string]any{"name": "sidecar", "image": map[string]any{"image": "busybox:1.36", "storage_media": "docker", "annotations": sidecarAnn}},
@@ -286,6 +295,13 @@ func TestConvertOfflineTemplateSuccess(t *testing.T) {
 	require.Equal(t, "sha256-25cd3633ca91", ann[constants.CubeAnnotationComponentCubeKernelVersion])
 	require.Equal(t, "v0.7.2", ann[constants.CubeAnnotationComponentCubeShimVersion])
 	require.Equal(t, "0.5.11", ann[constants.CubeAnnotationComponentEnvdVersion])
+	labels, ok := body["labels"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, wantID, labels[constants.CubeAnnotationAppSnapshotTemplateID])
+	require.NotContains(t, labels, constants.CubeAnnotationAppSnapshotTemplateAlias)
+	require.NotContains(t, labels, constants.CubeAnnotationJFSTemplateVariantID)
+	require.NotContains(t, labels, constants.CubeAnnotationJFSTemplateVariantPolicy)
+	require.Equal(t, "keep-label", labels["X-Caller"])
 
 	containers := body["containers"].([]any)
 	imageAnn := containers[0].(map[string]any)["image"].(map[string]any)["annotations"].(map[string]any)
@@ -401,6 +417,12 @@ func TestConvertOfflineSnapshotSuccess(t *testing.T) {
 	require.NotContains(t, ann, constants.CubeAnnotationRootfsArtifactURL)
 	require.NotContains(t, ann, constants.CubeAnnotationRootfsArtifactToken)
 	require.Equal(t, "v0.7.2", ann[constants.CubeAnnotationComponentCubeShimVersion])
+	snapLabels, ok := body["labels"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, wantID, snapLabels[constants.CubeAnnotationAppSnapshotTemplateID])
+	require.NotContains(t, snapLabels, constants.CubeAnnotationAppSnapshotTemplateAlias)
+	require.NotContains(t, snapLabels, constants.CubeAnnotationJFSTemplateVariantID)
+	require.Equal(t, "keep-label", snapLabels["X-Caller"])
 	require.NotContains(t, body, "distribution_scope")
 	require.NotContains(t, body, "extra_unknown_field")
 
@@ -457,6 +479,22 @@ func TestConvertOfflineDryRunDoesNotWriteOrCallCubelet(t *testing.T) {
 	require.ErrorIs(t, err, ErrSnapshotNotFound)
 }
 
+func TestConvertOfflineMapsCubeletValidationErrors(t *testing.T) {
+	setupConvertTestDB(t)
+	seedOfflineTestNode(t)
+	ctx := context.Background()
+	seedOfflineTestArtifact(t, offlineTestArtifactID, offlineTestArtifactSHA, offlineTestArtifactSz)
+	stubConvertSeams(t, []convertNode{{NodeID: "node-1", NodeIP: "10.0.0.1"}},
+		func(context.Context, string, *snapshotv1.ConvertRequest) (*snapshotv1.ConvertResponse, error) {
+			return nil, status.Error(codes.FailedPrecondition, "offline source fsck.rootfs is not clean or repaired")
+		})
+
+	req := offlineTestReq(t, false, offlineTestManifest(t, false))
+	_, err := ConvertOfflineTemplate(ctx, req)
+	require.ErrorIs(t, err, ErrConvertOfflineInvalid)
+	require.Contains(t, err.Error(), "cubelet rejected offline package")
+}
+
 func TestConvertOfflineManifestValidationFailures(t *testing.T) {
 	setupConvertTestDB(t)
 	seedOfflineTestNode(t)
@@ -492,6 +530,15 @@ func TestConvertOfflineManifestValidationFailures(t *testing.T) {
 		{name: "repaired is accepted", mutate: func(_ *testing.T, m map[string]any, _ *OfflineConvertRequest) {
 			m["fsck"] = map[string]any{"rootfs": "repaired"}
 		}},
+		{name: "fsck lossy not accepted", mutate: func(_ *testing.T, m map[string]any, _ *OfflineConvertRequest) {
+			m["fsck"] = map[string]any{"rootfs": "repaired", "lossy": true}
+		}, want: ErrConvertOfflineInvalid},
+		{name: "fsck lossy accepted", mutate: func(_ *testing.T, m map[string]any, _ *OfflineConvertRequest) {
+			m["fsck"] = map[string]any{"rootfs": "repaired", "lossy": true, "accepted_lossy": true}
+		}},
+		{name: "artifact block missing with artifact id", mutate: func(_ *testing.T, m map[string]any, _ *OfflineConvertRequest) {
+			delete(m, "artifact")
+		}, want: ErrConvertOfflineInvalid},
 		{name: "bad template alias", mutate: func(_ *testing.T, m map[string]any, _ *OfflineConvertRequest) { m["alias"] = "Bad_Alias" }, want: ErrInvalidAlias},
 		{name: "template alias prefix", mutate: func(_ *testing.T, m map[string]any, _ *OfflineConvertRequest) {
 			m["display_name"] = "tpl-x"

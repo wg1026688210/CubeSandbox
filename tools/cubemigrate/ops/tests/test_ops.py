@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -403,6 +404,122 @@ class VerifyTests(unittest.TestCase):
             f"UPDATE t_cube_template_definition SET request_json={env['db'].literal(json.dumps(obj))} "
             f"WHERE template_id={env['db'].literal(env['tpl_target'])}")
         self._assert_fail(env, "component_version_annotations")
+
+    def test_verify_accepts_explicit_lossy_repair(self):
+        env = self.make_env()
+        case_dir = env["bundle"] / "cases" / env["tpl_src"]
+        rootfs = (case_dir / "rootfs.raw").read_bytes()
+        rootfs_sha = hashlib.sha256(rootfs).hexdigest()
+        fsck_p = case_dir / "fsck.json"
+        fsck = json.loads(fsck_p.read_text())
+        fsck.update({
+            "status": "repaired", "repaired": True,
+            "before": {"rc": 4, "summary": "directory corrupted"},
+            "after": {"rc": 0, "summary": "clean"},
+            "sha256_before": "a" * 64, "sha256_after": rootfs_sha,
+            "lossy": True, "accepted_lossy": True,
+            "lossy_reasons": ["lost+found referenced"],
+        })
+        fsck_p.write_text(json.dumps(fsck, indent=2) + "\n")
+        src_p = case_dir / "source.json"
+        src = json.loads(src_p.read_text())
+        src["fsck"] = {
+            "rootfs": "repaired", "before": "rc=4", "after": "rc=0: clean",
+            "lossy": True, "accepted_lossy": True,
+            "lossy_reasons": ["lost+found referenced"],
+        }
+        src_p.write_text(json.dumps(src, indent=2) + "\n")
+        bj_p = env["bundle"] / "bundle.json"
+        bj = json.loads(bj_p.read_text())
+        entry = [c for c in bj["cases"] if c["source_id"] == env["tpl_src"]][0]
+        entry["fsck"] = {"rootfs": "repaired"}
+        for rel in ("fsck.json", "source.json"):
+            data = (case_dir / rel).read_bytes()
+            entry["files"][rel] = {"sha256": hashlib.sha256(data).hexdigest(),
+                                   "size": len(data)}
+        bj_p.write_text(json.dumps(bj, indent=2) + "\n")
+        report = run_verify(env["bundle"], env["cfg"], db=env["db"], runner=env["runner"])
+        self.assertEqual(report["status"], "PASS", report)
+        case = [c for c in report["cases"] if c["source_id"] == env["tpl_src"]][0]
+        checks = {ch["name"]: ch for ch in case["checks"]}
+        self.assertEqual(checks["fsck_lossy_accepted"]["status"], "PASS")
+        self.assertIn("possible data loss", checks["fsck_lossy_accepted"]["detail"])
+
+    def test_verify_stale_template_label(self):
+        env = self.make_env()
+        obj = json.loads(H.request_json_ok(env["snap_target"]))
+        obj["labels"] = {"cube.master.appsnapshot.template.id": "tpl-old-source"}
+        env["db"].execute(
+            f"UPDATE t_cube_snapshot SET request_json={env['db'].literal(json.dumps(obj))} "
+            f"WHERE snapshot_id={env['db'].literal(env['snap_target'])}")
+        self._assert_fail(env, "labels_clean")
+
+    def test_verify_stale_label_alias_and_container_annotation(self):
+        env = self.make_env()
+        obj = json.loads(H.request_json_ok(env["tpl_target"], env["art_req"]["artifact_id"]))
+        obj["labels"] = {
+            "cube.master.appsnapshot.template.id": env["tpl_target"],
+            "cube.master.appsnapshot.template.alias": "old-alias",
+        }
+        obj["containers"] = [{
+            "name": "cubebox-name-0",
+            "image": {
+                "image": env["art_req"]["artifact_id"],
+                "storage_media": "ext4",
+                "annotations": {
+                    "cube.master.rootfs.artifact.id": env["art_req"]["artifact_id"],
+                    "cube.master.rootfs.artifact.url": "http://old/x?token=abc",
+                },
+            },
+        }]
+        env["db"].execute(
+            f"UPDATE t_cube_template_definition SET request_json={env['db'].literal(json.dumps(obj))} "
+            f"WHERE template_id={env['db'].literal(env['tpl_target'])}")
+        self._assert_fail(env, "labels_clean")
+        self._assert_fail(env, "container_annotations")
+
+    def test_verify_container_missing_artifact_volume(self):
+        env = self.make_env()
+        obj = json.loads(H.request_json_ok(env["tpl_target"], env["art_req"]["artifact_id"]))
+        obj["containers"] = [{
+            "name": "cubebox-name-0",
+            "image": {
+                "image": env["art_req"]["artifact_id"],
+                "storage_media": "ext4",
+                "annotations": {
+                    "cube.master.rootfs.artifact.id": env["art_req"]["artifact_id"],
+                },
+            },
+        }]
+        env["db"].execute(
+            f"UPDATE t_cube_template_definition SET request_json={env['db'].literal(json.dumps(obj))} "
+            f"WHERE template_id={env['db'].literal(env['tpl_target'])}")
+        self._assert_fail(env, "container_annotations")
+
+    def test_verify_positive_container_and_labels_clean(self):
+        env = self.make_env()
+        obj = json.loads(H.request_json_ok(env["tpl_target"], env["art_req"]["artifact_id"]))
+        obj["labels"] = {"cube.master.appsnapshot.template.id": env["tpl_target"],
+                         "X-Caller": "X-Caller"}
+        obj["containers"] = [{
+            "name": "cubebox-name-0",
+            "image": {
+                "image": env["art_req"]["artifact_id"],
+                "storage_media": "ext4",
+                "annotations": {
+                    "cube.master.rootfs.artifact.id": env["art_req"]["artifact_id"],
+                    "cube.master.rootfs.image.volume": f"img-{env['art_req']['artifact_id']}",
+                },
+            },
+        }]
+        env["db"].execute(
+            f"UPDATE t_cube_template_definition SET request_json={env['db'].literal(json.dumps(obj))} "
+            f"WHERE template_id={env['db'].literal(env['tpl_target'])}")
+        report = run_verify(env["bundle"], env["cfg"], db=env["db"], runner=env["runner"])
+        self.assertEqual(report["status"], "PASS", report)
+        names = self._names(report)
+        self.assertEqual(names["labels_clean"], "PASS")
+        self.assertEqual(names["container_annotations"], "PASS")
 
     def test_verify_replica_artifact_mismatch(self):
         env = self.make_env()

@@ -4,8 +4,9 @@
 Commands:
   cubemigrate inventory --output inventory.json [--config FILE]
   cubemigrate export --inventory inventory.json --output-dir <bundle_dir> \
-      [--only ID ...] [--repair-rootfs auto|never|strict] [--resume] [--dry-run]
-  cubemigrate validate --bundle <bundle_dir> [--strict]
+      [--only ID ...] [--repair-rootfs auto|never|strict] [--accept-lossy-repair] \
+      [--resume] [--dry-run]
+  cubemigrate validate --bundle <bundle_dir> [--strict] [--fast]
 
 Config comes from --config JSON, env (CUBEMIGRATE_*), or CLI flags. No
 credentials are printed. With --dry-run export writes nothing and calls no
@@ -39,7 +40,10 @@ def _cmd_inventory(args):
         "s3lvol.sock": args.s3lvol_sock,
     }
     cfg = load_config(args.config, overrides)
-    inv = run_inventory(cfg)
+    if args.no_redact:
+        print("WARNING: --no-redact keeps raw artifact tokens/URLs in inventory output; "
+              "protect the file (chmod 600) and delete after export", file=sys.stderr)
+    inv = run_inventory(cfg, redact=not args.no_redact)
     if args.output == "-":
         json.dump(inv, sys.stdout, indent=2, ensure_ascii=False)
         sys.stdout.write("\n")
@@ -81,7 +85,8 @@ def _cmd_export(args):
     cfg = load_config(args.config, overrides)
     report = export_bundle(
         args.inventory, args.output_dir, cfg, only=only,
-        repair=args.repair_rootfs, resume=args.resume, dry_run=args.dry_run)
+        repair=args.repair_rootfs, resume=args.resume, dry_run=args.dry_run,
+        accept_lossy=args.accept_lossy_repair)
     print(json.dumps(report, indent=2, ensure_ascii=False))
     if args.dry_run:
         return 0
@@ -95,7 +100,10 @@ def _cmd_export(args):
 
 def _cmd_validate(args):
     from validate import validate_bundle
-    res = validate_bundle(args.bundle, strict=args.strict)
+    if args.fast and args.strict:
+        print("ERROR: --fast cannot be combined with --strict", file=sys.stderr)
+        return 1
+    res = validate_bundle(args.bundle, strict=args.strict, fast=args.fast)
     for c in res.checks:
         print(f"[ok]   {c}")
     for w in res.warnings:
@@ -126,6 +134,8 @@ def build_parser():
     pi.add_argument("--mysql-password", default=None)
     pi.add_argument("--mysql-database", default=None)
     pi.add_argument("--s3lvol-sock", default=None)
+    pi.add_argument("--no-redact", action="store_true",
+                    help="keep raw artifact tokens/URLs in inventory.json (sensitive)")
     pi.set_defaults(func=_cmd_inventory)
 
     pe = sub.add_parser("export", help="export cases into a bundle")
@@ -134,6 +144,9 @@ def build_parser():
     pe.add_argument("--only", action="append", nargs="+", metavar="ID",
                     help="export only these source IDs (repeatable)")
     pe.add_argument("--repair-rootfs", choices=("auto", "never", "strict"), default="auto")
+    pe.add_argument("--accept-lossy-repair", action="store_true",
+                    help="allow a repaired rootfs with e2fsck data-loss markers into ready "
+                         "(default: quarantine; explicitly accepts data loss)")
     pe.add_argument("--resume", action="store_true")
     pe.add_argument("--dry-run", action="store_true")
     _add_common_config_args(pe)
@@ -162,6 +175,9 @@ def build_parser():
     pv = sub.add_parser("validate", help="validate a bundle")
     pv.add_argument("--bundle", required=True)
     pv.add_argument("--strict", action="store_true")
+    pv.add_argument("--fast", action="store_true",
+                    help="skip sha256 for large raw/artifact files (>16MiB) for quick checks "
+                         "(not compatible with --strict)")
     pv.set_defaults(func=_cmd_validate)
     return p
 

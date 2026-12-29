@@ -21,12 +21,14 @@ OLD_ARTIFACT_ANNOTATIONS = (
     "cube.master.rootfs.artifact.sha256",
     "cube.master.rootfs.artifact.size_bytes",
     "cube.master.rootfs.artifact.direct_url",
+    "cube.master.rootfs.artifact.job_id",
 )
 ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 SPEC_DIR_RE = re.compile(r"^\d+C\d+M$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SECRET_KEY_RE = re.compile(r"(token|password|secret|credential|authorization)", re.I)
-TOKEN_QUERY_RE = re.compile(r"(token|X-Amz-Signature|X-Amz-Credential)=([^&\s]+)")
+TOKEN_QUERY_RE = re.compile(
+    r"(?i)(token|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=([^&\s\"'\\]+)")
 DEFAULT_MAX_META_FILE_BYTES = 512 * 1024 * 1024
 REQUIRED_METADATA_FILES = (
     "metadata.json",
@@ -148,7 +150,7 @@ def redact_obj(obj, secrets=()):
 
 
 SECRET_EMBED_RE = re.compile(
-    r"(?:token|artifact\.token|X-Amz-Signature)=([A-Za-z0-9._~%:-]{4,})")
+    r"(?i)(?:token|artifact\.token|X-Amz-Signature)=([A-Za-z0-9._~%:-]{4,})")
 
 
 def collect_secrets(rows):

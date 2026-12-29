@@ -115,6 +115,19 @@ func TestConvertSnapshotHTTPOfflineRouting(t *testing.T) {
 	require.False(t, got.DryRun)
 }
 
+func TestConvertHTTPRejectsOversizedBody(t *testing.T) {
+	big := strings.Repeat("a", maxConvertRequestBodyBytes+1)
+	body := `{"template_id":"tpl-x","backend":"cubestor","padding":"` + big + `"}`
+	out := convertTemplate(httptest.NewRequest(http.MethodPost, "/cube/template/convert",
+		strings.NewReader(body)), &CubeLog.RequestTrace{}).(*convertBackendResponse)
+	require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), out.Ret.RetCode)
+	require.Contains(t, out.Ret.RetMsg, "exceeds")
+	snapOut := convertSnapshot(httptest.NewRequest(http.MethodPost, "/cube/snapshot/convert",
+		strings.NewReader(body)), &CubeLog.RequestTrace{}).(*convertBackendResponse)
+	require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), snapOut.Ret.RetCode)
+	require.Contains(t, snapOut.Ret.RetMsg, "exceeds")
+}
+
 func TestConvertHTTPOfflineErrorMapping(t *testing.T) {
 	origOfflineTpl := convertOfflineTemplateFn
 	origOfflineSnap := convertOfflineSnapshotFn

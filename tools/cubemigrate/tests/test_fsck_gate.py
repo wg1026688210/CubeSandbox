@@ -121,7 +121,18 @@ class RealSampleTests(unittest.TestCase):
             self.assertEqual(len(rec["sha256_after"]), 64)
             self.assertNotEqual(rec["sha256_before"], rec["sha256_after"])
             self.assertTrue(os.path.isfile(rec["log"]))
-            self.assertEqual(fsck_gate.validate_fsck_record(rec), (True, "repaired"))
+            # Real T2 loses directory entries into lost+found; default validation
+            # must reject the record until the lossy flag is explicitly accepted.
+            self.assertTrue(rec["lossy"])
+            self.assertTrue(any("lost+found" in r for r in rec["lossy_reasons"]),
+                            rec["lossy_reasons"])
+            ok, reason = fsck_gate.validate_fsck_record(rec)
+            self.assertFalse(ok)
+            self.assertIn("lossy", reason)
+            accepted = dict(rec, accepted_lossy=True)
+            ok, reason = fsck_gate.validate_fsck_record(accepted)
+            self.assertTrue(ok, reason)
+            self.assertIn("lossy accepted", reason)
             self.assertEqual(_independent_e2fsck_n(copy), 0, "post-repair e2fsck -n must be clean")
             copy.unlink()
 
@@ -178,6 +189,7 @@ class RealSampleTests(unittest.TestCase):
                     self.assertEqual(rec["after"]["rc"], 0)
                     self.assertTrue(rec["repaired"])
                     self.assertNotEqual(rec["sha256_before"], rec["sha256_after"])
+                    self.assertFalse(rec["lossy"], f"{case}: {rec['lossy_reasons']}")
                     self.assertEqual(fsck_gate.validate_fsck_record(rec), (True, "repaired"))
                     self.assertEqual(_independent_e2fsck_n(copy), 0)
             self.assertEqual(_source_stat(src), before_stat, f"exports source {case} must stay untouched")
@@ -285,6 +297,27 @@ class FixtureTests(unittest.TestCase):
         # auto repair failed; original bad fixture still matches its hash
         self.assertEqual(fsck_gate.sha256_file(bad), bad_hash)
 
+    def test_lossy_marker_detection(self):
+        t2_like = (
+            "Pass 2: Checking directory structure\n"
+            "Directory inode 54, block #0, offset 0: directory corrupted\n"
+            "Salvage? yes\n"
+            "Pass 3: Checking directory connectivity\n"
+            "Unconnected directory inode 54 (was in /)\n"
+            "Connect to /lost+found? yes\n"
+            "Relocating block #123\n"
+        )
+        reasons = fsck_gate.detect_lossy_reasons(t2_like)
+        self.assertTrue(any("lost+found" in r for r in reasons), reasons)
+        self.assertTrue(any("salvaged" in r for r in reasons), reasons)
+        self.assertTrue(any("relocated" in r for r in reasons), reasons)
+        s3_like = (
+            "Pass 5: Checking group summary information\n"
+            "Free blocks count wrong (257379, counted=257328).\nFix? yes\n"
+            "Inode bitmap differences:  +56\nFix? yes\n"
+        )
+        self.assertEqual(fsck_gate.detect_lossy_reasons(s3_like), [])
+
     def test_preflight_errors_and_missing_tool(self):
         rec = _record("missing", "auto", fsck_gate.check_and_repair(
             str(self.td / "nope.raw"), mode="auto", log_dir=str(self.td / "logs")))
@@ -347,6 +380,15 @@ class ValidateRecordTests(unittest.TestCase):
     def test_positive(self):
         self.assertEqual(fsck_gate.validate_fsck_record(self._clean()), (True, "clean"))
         self.assertEqual(fsck_gate.validate_fsck_record(self._repaired()), (True, "repaired"))
+        # Old records without lossy fields stay compatible.
+        self.assertEqual(fsck_gate.validate_fsck_record(self._repaired(lossy=False)), (True, "repaired"))
+        lossy = self._repaired(lossy=True, lossy_reasons=["lost+found referenced"])
+        ok, reason = fsck_gate.validate_fsck_record(lossy)
+        self.assertFalse(ok)
+        self.assertIn("lossy", reason)
+        ok, reason = fsck_gate.validate_fsck_record(dict(lossy, accepted_lossy=True))
+        self.assertTrue(ok, reason)
+        self.assertIn("lost+found", reason)
 
     def test_negative_statuses(self):
         quarantined = self._clean(status="quarantined", before={"rc": 4, "summary": "bad"})
@@ -379,6 +421,13 @@ class ValidateRecordTests(unittest.TestCase):
             self._repaired(after={"rc": 4, "summary": "still bad"}),
             self._repaired(sha256_after=""),
             self._repaired(log=None),
+            self._repaired(sha256_after=self.SHA_A),
+            self._repaired(lossy="yes"),
+            self._repaired(lossy=[], accepted_lossy=False),
+            self._repaired(lossy=True, accepted_lossy=False),
+            self._repaired(accepted_lossy=True),
+            self._clean(lossy=True),
+            self._clean(accepted_lossy=True),
         ]
         for rec in cases:
             ok, reason = fsck_gate.validate_fsck_record(rec)

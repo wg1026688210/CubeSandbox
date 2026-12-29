@@ -45,7 +45,10 @@ def _fsck_summary(record):
         return (f"rc={rc}: {summary}" if summary else f"rc={rc}")[:1000]
     return {"rootfs": str(record.get("status") or ""),
             "before": fmt(record.get("before")),
-            "after": fmt(record.get("after"))}
+            "after": fmt(record.get("after")),
+            "lossy": bool(record.get("lossy", False)),
+            "lossy_reasons": list(record.get("lossy_reasons") or []),
+            "accepted_lossy": bool(record.get("accepted_lossy", False))}
 
 
 def _validate_fsck_record(module, record):
@@ -292,7 +295,7 @@ def _acquire_blockdev_raw(label, source_id, out_path, client, log, runner):
     return out_path
 
 
-def _dry_run_plan(kind, row, inv, cfg, repair_mode):
+def _dry_run_plan(kind, row, inv, cfg, repair_mode, accept_lossy=False):
     sid = _row_id(kind, row)
     uuids = _parse_export_uuids(row)
     volumes = {}
@@ -333,7 +336,7 @@ def _dry_run_plan(kind, row, inv, cfg, repair_mode):
         "volumes": volumes,
         "metadata": f"copy {meta_dir}" if meta_dir else "extract meta.raw via debugfs (or ro loop fallback)",
         "artifact": artifact,
-        "fsck": {"mode": repair_mode},
+        "fsck": {"mode": repair_mode, "accept_lossy_repair": bool(accept_lossy)},
     }
 
 
@@ -357,7 +360,7 @@ def _hash_staging(staging, log_path):
 
 
 def _export_case(bundle_dir, case_final, staging, kind, row, inv, cfg, deps,
-                 repair_mode, source_id, log):
+                 repair_mode, source_id, log, accept_lossy=False):
     source_table = SOURCE_TABLES[kind]
     replicas = [r for r in inv.get("replicas", [])
                 if isinstance(r, dict) and r.get("template_id") == source_id]
@@ -469,19 +472,38 @@ def _export_case(bundle_dir, case_final, staging, kind, row, inv, cfg, deps,
     log_val = record.get("log")
     if isinstance(log_val, str) and log_val.startswith(str(staging)):
         record["log"] = str(case_final) + log_val[len(str(staging)):]
+    lossy = bool(record.get("lossy", False))
+    accepted_lossy = bool(accept_lossy and lossy)
+    record["accepted_lossy"] = accepted_lossy
     ok, reason = _validate_fsck_record(fsck_module, record)
     if not ok:
         record = dict(record)
-        record["validation_error"] = reason
-        if record.get("status") in ("clean", "repaired") or \
-                record.get("status") not in ("clean", "repaired", "quarantined", "failed"):
-            record["status"] = "failed"
+        if lossy and record.get("status") == "repaired" and not accepted_lossy:
+            record["quarantine_reason"] = reason
+        else:
+            record["validation_error"] = reason
+            if record.get("status") in ("clean", "repaired") or \
+                    record.get("status") not in ("clean", "repaired", "quarantined", "failed"):
+                record["status"] = "failed"
     status = record.get("status")
     if status not in ("clean", "repaired", "quarantined", "failed"):
         status = "failed"
         record = dict(record)
         record["status"] = status
         record["validation_error"] = f"invalid fsck status {record.get('status')!r}"
+    case_status = "ready" if status in ("clean", "repaired") else status
+    error = "" if case_status == "ready" else f"rootfs fsck status={status}"
+    if status == "repaired" and lossy:
+        detail = "; ".join(record.get("lossy_reasons") or []) or "e2fsck lost+found/salvage detected"
+        if accepted_lossy:
+            log.append("WARNING: rootfs fsck repaired with data loss (lossy: " + detail +
+                       ") and accepted_lossy=true (--accept-lossy-repair); rebuild recommended")
+        else:
+            case_status = "quarantined"
+            error = (f"rootfs fsck repaired with possible data loss (lossy: {detail}); "
+                     "quarantined: rebuild from a clean source or re-export with "
+                     "--accept-lossy-repair to override")
+            record["quarantine_reason"] = error
     fsck_json = dict(record)
     fsck_json["mode"] = repair_mode
     write_json_atomic(staging / "fsck.json", fsck_json)
@@ -510,8 +532,6 @@ def _export_case(bundle_dir, case_final, staging, kind, row, inv, cfg, deps,
     # export.log (caller adds final status line and hashes the tree once)
     (staging / "export.log").write_text("\n".join(log) + "\n")
 
-    case_status = "ready" if status in ("clean", "repaired") else status
-    error = "" if case_status == "ready" else f"rootfs fsck status={status}"
     entry = {
         "source_id": source_id,
         "source_kind": kind,
@@ -562,7 +582,7 @@ def _case_ready_ok(bundle_dir, entry):
 
 
 def export_bundle(inventory_path, output_dir, cfg, only=None, repair="auto",
-                  resume=False, dry_run=False, deps=None):
+                  resume=False, dry_run=False, deps=None, accept_lossy=False):
     if repair not in ("auto", "never", "strict"):
         raise MigrateError(f"invalid --repair-rootfs {repair!r}")
     deps = dict(deps or {})
@@ -571,7 +591,8 @@ def export_bundle(inventory_path, output_dir, cfg, only=None, repair="auto",
     selected, skipped = select_cases(inv, only)
 
     if dry_run:
-        plans = [_dry_run_plan(kind, row, inv, cfg, repair) for kind, row in selected]
+        plans = [_dry_run_plan(kind, row, inv, cfg, repair, accept_lossy)
+                 for kind, row in selected]
         return {"bundle_dir": str(output_dir), "dry_run": True,
                 "cases": plans, "skipped": skipped}
 
@@ -630,7 +651,7 @@ def export_bundle(inventory_path, output_dir, cfg, only=None, repair="auto",
                f"started_at={utc_now_rfc3339()}"]
         try:
             entry = _export_case(bundle_dir, final, staging, kind, row, inv, cfg, deps,
-                                 repair, sid, log)
+                                 repair, sid, log, accept_lossy=accept_lossy)
             log.append(f"case status={entry['status']} finished_at={utc_now_rfc3339()}")
             _write_log_file(staging, log)
             entry["files"] = _hash_staging(staging, staging / "export.log")

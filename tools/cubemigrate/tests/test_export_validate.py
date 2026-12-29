@@ -51,10 +51,11 @@ def _clone_bundle(src, dst):
 
 
 class FakeFsck:
-    def __init__(self, status="repaired", modify=True, bad_record=False):
+    def __init__(self, status="repaired", modify=True, bad_record=False, lossy=False):
         self.status = status
         self.modify = modify
         self.bad_record = bad_record
+        self.lossy = lossy
 
     def _sha(self, p):
         return hashlib.sha256(Path(p).read_bytes()).hexdigest()
@@ -80,6 +81,9 @@ class FakeFsck:
             "sha256_after": after,
             "tool": "fake-e2fsck",
             "log": log_path,
+            "lossy": bool(self.lossy and self.status == "repaired"),
+            "lossy_reasons": (["unconnected directory moved to lost+found"]
+                              if self.lossy and self.status == "repaired" else []),
         }
         if self.bad_record:
             rec["status"] = "repaired"
@@ -343,6 +347,105 @@ class TestExportFsckAndNegatives(unittest.TestCase):
         res = validate_bundle(out, strict=True, fsck_module=fake)
         self.assertEqual(res.errors, [], res.errors)
 
+    def test_lossy_repaired_quarantined_by_default(self):
+        fb = H.FixtureBuilder(self.tmp / "src")
+        sid = fb.add_case("template", display_name="lossy-me")
+        inv = fb.build()
+        cfg = H.make_config(fb.cfg_overrides())
+        out = self.tmp / "bundle-lossy"
+        fake = FakeFsck("repaired", lossy=True)
+        rep = export_bundle(inv, out, cfg, deps={"fsck_module": fake})
+        entry = rep["cases"][0]
+        self.assertEqual(entry["status"], "quarantined", entry)
+        self.assertIn("data loss", entry["error"])
+        self.assertIn("lost+found", entry["error"])
+        self.assertIn("--accept-lossy-repair", entry["error"])
+        fsck = _read(out / "cases" / sid / "fsck.json")
+        self.assertEqual(fsck["status"], "repaired")
+        self.assertTrue(fsck["lossy"])
+        self.assertFalse(fsck["accepted_lossy"])
+        self.assertIn("quarantine_reason", fsck)
+        src = _read(out / "cases" / sid / "source.json")
+        self.assertEqual(src["fsck"]["rootfs"], "repaired")
+        self.assertTrue(src["fsck"]["lossy"])
+        self.assertFalse(src["fsck"]["accepted_lossy"])
+        bj = _read(out / "bundle.json")
+        case = [c for c in bj["cases"] if c["source_id"] == sid][0]
+        self.assertEqual(case["status"], "quarantined")
+        self.assertEqual(case["fsck"]["rootfs"], "repaired")
+        res = validate_bundle(out, fsck_module=fake)
+        self.assertEqual(res.errors, [], res.errors)
+        res_strict = validate_bundle(out, strict=True, fsck_module=fake)
+        self.assertTrue(any("status=ready" in e for e in res_strict.errors))
+
+    def test_lossy_repaired_accepted_with_flag(self):
+        fb = H.FixtureBuilder(self.tmp / "src")
+        sid = fb.add_case("template", display_name="lossy-ok")
+        inv = fb.build()
+        cfg = H.make_config(fb.cfg_overrides())
+        out = self.tmp / "bundle-lossy-ok"
+        fake = FakeFsck("repaired", lossy=True)
+        rep = export_bundle(inv, out, cfg, deps={"fsck_module": fake},
+                            accept_lossy=True)
+        self.assertEqual(rep["cases"][0]["status"], "ready", rep["cases"])
+        fsck = _read(out / "cases" / sid / "fsck.json")
+        self.assertTrue(fsck["lossy"])
+        self.assertTrue(fsck["accepted_lossy"])
+        src = _read(out / "cases" / sid / "source.json")
+        self.assertTrue(src["fsck"]["lossy"])
+        self.assertTrue(src["fsck"]["accepted_lossy"])
+        self.assertTrue(src["fsck"]["lossy_reasons"])
+        res = validate_bundle(out, fsck_module=fake)
+        self.assertEqual(res.errors, [], res.errors)
+        self.assertTrue(any("possible data loss" in w or "lossy" in w
+                            for w in res.warnings), res.warnings)
+        res_strict = validate_bundle(out, strict=True, fsck_module=fake)
+        self.assertTrue(any("lossy" in e for e in res_strict.errors), res_strict.errors)
+
+    def test_lossy_ready_without_acceptance_rejected_by_validate(self):
+        fb = H.FixtureBuilder(self.tmp / "src")
+        sid = fb.add_case("template", display_name="tampered")
+        inv = fb.build()
+        cfg = H.make_config(fb.cfg_overrides())
+        out = self.tmp / "bundle-tamper"
+        fake = FakeFsck("repaired", lossy=True)
+        export_bundle(inv, out, cfg, deps={"fsck_module": fake})
+        bj = _read(out / "bundle.json")
+        case = [c for c in bj["cases"] if c["source_id"] == sid][0]
+        case["status"] = "ready"
+        case["error"] = ""
+        (out / "bundle.json").write_text(json.dumps(bj, indent=2) + "\n")
+        res = validate_bundle(out, fsck_module=fake)
+        self.assertTrue(any("lossy" in e for e in res.errors), res.errors)
+
+    def test_fast_validate_skips_large_sha_only(self):
+        fb = H.FixtureBuilder(self.tmp / "src")
+        sid = fb.add_case("template", display_name="fast-check")
+        inv = fb.build()
+        cfg = H.make_config(fb.cfg_overrides())
+        out = self.tmp / "bundle-fast"
+        export_bundle(inv, out, cfg, deps=_deps())
+        # rootfs is tiny in this fixture; corrupt bundle.json sha and confirm
+        # default catches it, then force a tiny fast threshold via monkeypatch.
+        bj_path = out / "bundle.json"
+        bj = _read(bj_path)
+        case = [c for c in bj["cases"] if c["source_id"] == sid][0]
+        case["files"]["rootfs.raw"]["sha256"] = "0" * 64
+        bj_path.write_text(json.dumps(bj, indent=2) + "\n")
+        res_default = validate_bundle(out, fsck_module=stub_fsck)
+        self.assertTrue(any("sha256 mismatch for rootfs.raw" in e for e in res_default.errors))
+        import validate as V
+        old = V.FAST_HASH_SKIP_BYTES
+        V.FAST_HASH_SKIP_BYTES = 1
+        try:
+            res_fast = validate_bundle(out, fsck_module=stub_fsck, fast=True)
+        finally:
+            V.FAST_HASH_SKIP_BYTES = old
+        self.assertEqual(res_fast.errors, [], res_fast.errors)
+        self.assertTrue(any("fast mode" in w for w in res_fast.warnings), res_fast.warnings)
+        res_strict = validate_bundle(out, strict=True, fsck_module=stub_fsck, fast=True)
+        self.assertTrue(any("fast mode" in e for e in res_strict.errors))
+
     def test_bad_fsck_record_rejected(self):
         fb = H.FixtureBuilder(self.tmp / "src")
         sid = fb.add_case("template", display_name="badrec")
@@ -511,6 +614,38 @@ class TestExportFsckAndNegatives(unittest.TestCase):
             self.assertEqual(src["export_uuids"][label], uuids[label])
         res = validate_bundle(out, strict=True, fsck_module=stub_fsck)
         self.assertEqual(res.errors, [], res.errors)
+
+    def test_export_template_reuses_existing_export_from_json_string(self):
+        fb = H.FixtureBuilder(self.tmp / "src")
+        sid = fb.add_case("template", display_name="rpc-existing")
+        inv = fb.build()
+        uuids = fb.expected[sid]["uuids"]
+        calls = []
+
+        def rpc_fn(method, params):
+            calls.append((method, params))
+            if method == "rcow_get_exports":
+                return json.dumps([
+                    {"snapshot": f"tpl-{sid}-rootfs", "export_uuid": uuids["rootfs"]},
+                    {"snapshot": f"tpl-{sid}-memory-snap", "export_uuid": uuids["memory"]},
+                    {"snapshot": f"s3-meta-{sid}-snap", "export_uuid": uuids["metadata"]},
+                ])
+            raise AssertionError(f"unexpected rpc {method}")
+
+        from stores import S3lvolClient
+        client = S3lvolClient(rpc_fn=rpc_fn)
+        overrides = fb.cfg_overrides()
+        overrides["manifests_dir"] = None
+        cfg = H.make_config(overrides)
+        out = self.tmp / "bundle-rpc-existing"
+        rep = export_bundle(inv, out, cfg, deps={"fsck_module": stub_fsck,
+                                                "s3lvol_client": client})
+        self.assertEqual(rep["cases"][0]["status"], "ready", rep["cases"])
+        exported = [p for m, p in calls if m == "rcow_export_snapshot"]
+        self.assertEqual(exported, [])
+        src = _read(out / "cases" / sid / "source.json")
+        for label in ("rootfs", "memory", "metadata"):
+            self.assertEqual(src["export_uuids"][label], uuids[label])
 
     def test_export_blockdev_fallback_command_layer(self):
         fb = H.FixtureBuilder(self.tmp / "src")
