@@ -1,4 +1,5 @@
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -14,8 +15,9 @@ from bundle import export_bundle
 from common import MigrateError, sha256_file
 from validate import validate_bundle
 
-sys.path.insert(0, str(H.STUB_DIR))
-import fsck_gate as stub_fsck  # noqa: E402
+_spec = importlib.util.spec_from_file_location("fsck_gate_stub", Path(H.STUB_DIR) / "fsck_gate.py")
+stub_fsck = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(stub_fsck)
 
 
 def _deps():
@@ -769,7 +771,10 @@ class TestCli(unittest.TestCase):
         out = self.tmp / "bundle"
         p = self._run(["export", "--inventory", str(inv), "--output-dir", str(out),
                        "--config", str(cfg_file)])
-        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        # Non-ext4 rootfs is rejected by fsck preflight as `failed` (exit 1);
+        # unrepairable-ext4 `quarantined` (exit 2) is covered by T2 fsck tests
+        # and with a stubbed fsck module in TestExportValidate.
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         p2 = self._run(["validate", "--bundle", str(out)])
         self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
         p3 = self._run(["validate", "--bundle", str(out), "--strict"])
