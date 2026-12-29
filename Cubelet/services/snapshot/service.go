@@ -29,6 +29,7 @@ var _ api.SnapshotServer = &service{}
 var (
 	snapshotUploadStatus     = storage.SnapshotUploadStatus
 	convertPackage           = storage.ConvertPackage
+	convertOfflinePackage    = storage.ConvertOfflinePackage
 	convertEnsureSharedImage = func(ctx context.Context, volumeName string, annotations map[string]string) error {
 		spec := &cubeimages.ImageSpec{Annotations: annotations}
 		return storage.EnsureCubestorImageVolume(ctx, volumeName, func(fetchCtx context.Context, dstPath string) error {
@@ -171,12 +172,23 @@ func normalizeStatusBackend(raw string) (string, error) {
 	return cow.NormalizeBackend(raw)
 }
 
+func isOfflineSourceBackend(raw string) bool {
+	return strings.EqualFold(strings.TrimSpace(raw), "offline")
+}
+
 // Convert copies a template or user snapshot onto cubestor.
 func (s *service) Convert(ctx context.Context, req *api.ConvertRequest) (*api.ConvertResponse, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request is required")
 	}
-	entry, err := convertPackage(ctx, req.GetSourceBackend(), req.GetSourceId(), req.GetTargetBackend(), req.GetTargetId())
+	var entry *storage.SnapshotCatalogEntry
+	var err error
+	if isOfflineSourceBackend(req.GetSourceBackend()) {
+		manifestSHA := strings.TrimSpace(req.GetSharedImageAnnotations()[storage.OfflineSourceManifestSHA256Annotation])
+		entry, err = convertOfflinePackage(ctx, req.GetSourceId(), req.GetTargetBackend(), req.GetTargetId(), manifestSHA)
+	} else {
+		entry, err = convertPackage(ctx, req.GetSourceBackend(), req.GetSourceId(), req.GetTargetBackend(), req.GetTargetId())
+	}
 	if err != nil {
 		if errors.Is(err, storage.ErrConvertInProgress) {
 			return nil, status.Errorf(codes.AlreadyExists, "convert package: %v", err)

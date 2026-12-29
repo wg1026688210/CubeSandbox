@@ -233,3 +233,69 @@ func TestConvertEnsuresSharedImageVolumeDuringConvert(t *testing.T) {
 		t.Fatalf("err=%v, want FailedPrecondition", err)
 	}
 }
+
+func TestConvertOfflineRoutesToOfflinePackageAndKeepsSharedImage(t *testing.T) {
+	origOffline := convertOfflinePackage
+	origConvert := convertPackage
+	origEnsure := convertEnsureSharedImage
+	t.Cleanup(func() {
+		convertOfflinePackage = origOffline
+		convertPackage = origConvert
+		convertEnsureSharedImage = origEnsure
+	})
+
+	var gotSourcePackage, gotTargetBackend, gotTargetID, gotSHA string
+	convertOfflinePackage = func(_ context.Context, sourcePackage, targetBackend, targetID, manifestSHA256 string) (*storage.SnapshotCatalogEntry, error) {
+		gotSourcePackage, gotTargetBackend, gotTargetID, gotSHA = sourcePackage, targetBackend, targetID, manifestSHA256
+		return &storage.SnapshotCatalogEntry{
+			SnapshotID:      targetID,
+			Backend:         targetBackend,
+			RootfsSizeBytes: 4096,
+			RootfsVol:       "tpl-" + targetID + "-rootfs",
+			MemoryVol:       "tpl-" + targetID + "-memory",
+		}, nil
+	}
+	convertPackage = func(context.Context, string, string, string, string) (*storage.SnapshotCatalogEntry, error) {
+		t.Fatal("offline convert must not call the live-backend convert path")
+		return nil, nil
+	}
+	var gotVolume string
+	var gotAnnotations map[string]string
+	convertEnsureSharedImage = func(_ context.Context, volumeName string, annotations map[string]string) error {
+		gotVolume = volumeName
+		gotAnnotations = annotations
+		return nil
+	}
+
+	annotations := map[string]string{
+		"cube.master.rootfs.artifact.url":             "http://master/rfs-1",
+		storage.OfflineSourceManifestSHA256Annotation: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	}
+	rsp, err := (&service{}).Convert(context.Background(), &api.ConvertRequest{
+		RequestId:              "req-offline",
+		SourceId:               "cases/tpl-src",
+		SourceBackend:          "offline",
+		TargetId:               "tpl-dst",
+		TargetBackend:          "cubestor",
+		SharedImageVolume:      "img-rfs-1",
+		SharedImageAnnotations: annotations,
+	})
+	if err != nil {
+		t.Fatalf("Convert: %v", err)
+	}
+	if gotSourcePackage != "cases/tpl-src" || gotTargetBackend != "cubestor" || gotTargetID != "tpl-dst" {
+		t.Fatalf("unexpected offline args: %q %q %q", gotSourcePackage, gotTargetBackend, gotTargetID)
+	}
+	if gotSHA != annotations[storage.OfflineSourceManifestSHA256Annotation] {
+		t.Fatalf("manifest sha=%q", gotSHA)
+	}
+	if gotVolume != "img-rfs-1" {
+		t.Fatalf("shared image volume=%q", gotVolume)
+	}
+	if gotAnnotations["cube.master.rootfs.artifact.url"] != "http://master/rfs-1" {
+		t.Fatalf("shared image annotations=%v", gotAnnotations)
+	}
+	if rsp.GetTargetId() != "tpl-dst" || rsp.GetRootfsVol() != "tpl-tpl-dst-rootfs" || rsp.GetMemoryVol() != "tpl-tpl-dst-memory" {
+		t.Fatalf("unexpected response %+v", rsp)
+	}
+}
