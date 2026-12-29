@@ -182,6 +182,11 @@ var SnapshotConvertCommand = cli.Command{
 	Flags: []cli.Flag{
 		cli.StringFlag{Name: "snapshot-id", Usage: "snapshot id or display name"},
 		cli.StringFlag{Name: "backend", Usage: "target backend; must be cubestor"},
+		cli.StringFlag{Name: "source-backend", Usage: "source backend for offline import; must be offline"},
+		cli.StringFlag{Name: "source-package", Usage: "offline package path relative to Cubelet offline_source_root"},
+		cli.StringFlag{Name: "source-manifest", Usage: "path to the offline package source.json"},
+		cli.StringFlag{Name: "source-node", Usage: "optional execution node id for offline import"},
+		cli.BoolFlag{Name: "dry-run", Usage: "validate the offline package and print the plan without writing state"},
 		cli.BoolFlag{Name: "json", Usage: "print raw json response"},
 	},
 	Action: func(c *cli.Context) error {

@@ -6,6 +6,9 @@ package cubebox
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -806,22 +809,36 @@ var TemplateSetAliasCommand = cli.Command{
 }
 
 type convertBackendRequest struct {
-	TemplateID string `json:"template_id,omitempty"`
-	SnapshotID string `json:"snapshot_id,omitempty"`
-	Backend    string `json:"backend,omitempty"`
+	TemplateID           string          `json:"template_id,omitempty"`
+	SnapshotID           string          `json:"snapshot_id,omitempty"`
+	Backend              string          `json:"backend,omitempty"`
+	SourceBackend        string          `json:"source_backend,omitempty"`
+	SourcePackage        string          `json:"source_package,omitempty"`
+	SourceManifest       json.RawMessage `json:"source_manifest,omitempty"`
+	SourceManifestSHA256 string          `json:"source_manifest_sha256,omitempty"`
+	SourceNodeID         string          `json:"source_node_id,omitempty"`
+	DryRun               bool            `json:"dry_run,omitempty"`
 }
 
 type convertBackendResponse struct {
-	Ret      *types.Ret `json:"ret,omitempty"`
-	SourceID string     `json:"source_id,omitempty"`
-	ID       string     `json:"id,omitempty"`
-	Backend  string     `json:"backend,omitempty"`
-	NodeID   string     `json:"node_id,omitempty"`
+	Ret      *types.Ret                         `json:"ret,omitempty"`
+	SourceID string                             `json:"source_id,omitempty"`
+	ID       string                             `json:"id,omitempty"`
+	Backend  string                             `json:"backend,omitempty"`
+	NodeID   string                             `json:"node_id,omitempty"`
+	DryRun   bool                               `json:"dry_run,omitempty"`
+	Plan     *templatecenter.OfflineConvertPlan `json:"plan,omitempty"`
 }
+
+const maxOfflineSourceManifestBytes = 4 << 20
 
 func runConvert(c *cli.Context, endpoint string, req convertBackendRequest) error {
 	req.Backend = strings.TrimSpace(c.String("backend"))
 	if err := requireCubestorTarget(req.Backend); err != nil {
+		return err
+	}
+	offline, err := populateOfflineConvertRequest(c, &req)
+	if err != nil {
 		return err
 	}
 	body, err := jsoniter.Marshal(&req)
@@ -832,6 +849,9 @@ func runConvert(c *cli.Context, endpoint string, req convertBackendRequest) erro
 		timeout := templatecenter.SnapshotOperationTimeout()
 		if req.TemplateID != "" {
 			timeout = templatecenter.TemplateConvertTimeout
+		}
+		if offline && templatecenter.OfflineConvertTimeout() > timeout {
+			timeout = templatecenter.OfflineConvertTimeout()
 		}
 		_ = c.GlobalSet("timeout", (timeout + time.Minute).String())
 	}
@@ -844,10 +864,52 @@ func runConvert(c *cli.Context, endpoint string, req convertBackendRequest) erro
 	}
 	if c.Bool("json") {
 		commands.PrintAsJSON(rsp)
+	} else if rsp.DryRun {
+		fmt.Printf("dry_run=true source_id=%s id=%s backend=%s node_id=%s\n", rsp.SourceID, rsp.ID, rsp.Backend, rsp.NodeID)
 	} else {
 		fmt.Printf("source_id=%s id=%s backend=%s node_id=%s\n", rsp.SourceID, rsp.ID, rsp.Backend, rsp.NodeID)
 	}
 	return nil
+}
+
+func populateOfflineConvertRequest(c *cli.Context, req *convertBackendRequest) (bool, error) {
+	sourceBackend := strings.ToLower(strings.TrimSpace(c.String("source-backend")))
+	if sourceBackend == "" {
+		if strings.TrimSpace(c.String("source-package")) != "" || strings.TrimSpace(c.String("source-manifest")) != "" ||
+			strings.TrimSpace(c.String("source-node")) != "" || c.Bool("dry-run") {
+			return false, errors.New("--source-backend offline is required for --source-package/--source-manifest/--source-node/--dry-run")
+		}
+		return false, nil
+	}
+	if sourceBackend != templatecenter.OfflineSourceBackend {
+		return false, errors.New("source-backend must be offline")
+	}
+	req.SourceBackend = sourceBackend
+	req.SourcePackage = strings.TrimSpace(c.String("source-package"))
+	if req.SourcePackage == "" {
+		return false, errors.New("source-package is required when source-backend is offline")
+	}
+	manifestPath := strings.TrimSpace(c.String("source-manifest"))
+	if manifestPath == "" {
+		return false, errors.New("source-manifest is required when source-backend is offline")
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return false, fmt.Errorf("read source manifest: %w", err)
+	}
+	if len(raw) > maxOfflineSourceManifestBytes {
+		return false, fmt.Errorf("source manifest exceeds %d bytes", maxOfflineSourceManifestBytes)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return false, errors.New("source-manifest must be a JSON object")
+	}
+	sum := sha256.Sum256(raw)
+	req.SourceManifest = json.RawMessage(raw)
+	req.SourceManifestSHA256 = hex.EncodeToString(sum[:])
+	req.SourceNodeID = strings.TrimSpace(c.String("source-node"))
+	req.DryRun = c.Bool("dry-run")
+	return true, nil
 }
 
 func requireCubestorTarget(backend string) error {
@@ -867,6 +929,11 @@ var TemplateConvertCommand = cli.Command{
 	Flags: []cli.Flag{
 		cli.StringFlag{Name: "template-id", Usage: "template id or current alias"},
 		cli.StringFlag{Name: "backend", Usage: "target backend; must be cubestor"},
+		cli.StringFlag{Name: "source-backend", Usage: "source backend for offline import; must be offline"},
+		cli.StringFlag{Name: "source-package", Usage: "offline package path relative to Cubelet offline_source_root"},
+		cli.StringFlag{Name: "source-manifest", Usage: "path to the offline package source.json"},
+		cli.StringFlag{Name: "source-node", Usage: "optional execution node id for offline import"},
+		cli.BoolFlag{Name: "dry-run", Usage: "validate the offline package and print the plan without writing state"},
 		cli.BoolFlag{Name: "json", Usage: "print raw json response"},
 	},
 	Action: func(c *cli.Context) error {

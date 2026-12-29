@@ -5,9 +5,11 @@
 package cube
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -20,34 +22,53 @@ import (
 )
 
 var (
-	convertTemplateFn = templatecenter.ConvertTemplate
-	convertSnapshotFn = templatecenter.ConvertSnapshot
+	convertTemplateFn        = templatecenter.ConvertTemplate
+	convertSnapshotFn        = templatecenter.ConvertSnapshot
+	convertOfflineTemplateFn = templatecenter.ConvertOfflineTemplate
+	convertOfflineSnapshotFn = templatecenter.ConvertOfflineSnapshot
 )
 
+const maxOfflineManifestBodyBytes = 4 << 20
+
 type convertBackendRequest struct {
-	TemplateID string `json:"template_id,omitempty"`
-	SnapshotID string `json:"snapshot_id,omitempty"`
-	Backend    string `json:"backend,omitempty"`
+	TemplateID           string          `json:"template_id,omitempty"`
+	SnapshotID           string          `json:"snapshot_id,omitempty"`
+	Backend              string          `json:"backend,omitempty"`
+	SourceBackend        string          `json:"source_backend,omitempty"`
+	SourcePackage        string          `json:"source_package,omitempty"`
+	SourceManifest       json.RawMessage `json:"source_manifest,omitempty"`
+	SourceManifestSHA256 string          `json:"source_manifest_sha256,omitempty"`
+	SourceNodeID         string          `json:"source_node_id,omitempty"`
+	DryRun               bool            `json:"dry_run,omitempty"`
 }
 
 type convertBackendResponse struct {
 	*types.Res
-	SourceID string `json:"source_id,omitempty"`
-	ID       string `json:"id,omitempty"`
-	Backend  string `json:"backend,omitempty"`
-	NodeID   string `json:"node_id,omitempty"`
+	SourceID string                             `json:"source_id,omitempty"`
+	ID       string                             `json:"id,omitempty"`
+	Backend  string                             `json:"backend,omitempty"`
+	NodeID   string                             `json:"node_id,omitempty"`
+	DryRun   bool                               `json:"dry_run,omitempty"`
+	Plan     *templatecenter.OfflineConvertPlan `json:"plan,omitempty"`
 }
 
 func convertTemplateGinHandler(c *gin.Context) {
 	rt := CubeLog.GetTraceInfo(c.Request.Context())
-	extendWriteDeadline(c.Writer, templatecenter.TemplateConvertTimeout+snapshotResponseWriteDeadlineBuffer)
+	extendWriteDeadline(c.Writer, maxConvertTimeout(templatecenter.TemplateConvertTimeout)+snapshotResponseWriteDeadlineBuffer)
 	common.WriteAPI(c, convertTemplate(c.Request, rt))
 }
 
 func convertSnapshotGinHandler(c *gin.Context) {
 	rt := CubeLog.GetTraceInfo(c.Request.Context())
-	extendSnapshotWriteDeadline(c.Writer)
+	extendWriteDeadline(c.Writer, maxConvertTimeout(templatecenter.SnapshotOperationTimeout())+snapshotResponseWriteDeadlineBuffer)
 	common.WriteAPI(c, convertSnapshot(c.Request, rt))
+}
+
+func maxConvertTimeout(base time.Duration) time.Duration {
+	if offline := templatecenter.OfflineConvertTimeout(); offline > base {
+		return offline
+	}
+	return base
 }
 
 func convertTemplate(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
@@ -64,6 +85,25 @@ func convertTemplate(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		"TemplateID": sourceID,
 		"Backend":    body.Backend,
 	}))
+	if isOfflineConvertRequest(body) {
+		if len(body.SourceManifest) > maxOfflineManifestBodyBytes {
+			return convertResponse(errorcode.ErrorCode_MasterParamsError, "source_manifest is too large", nil)
+		}
+		result, err := convertOfflineTemplateFn(ctx, templatecenter.OfflineConvertRequest{
+			SourceID:             sourceID,
+			SourceBackend:        body.SourceBackend,
+			SourcePackage:        body.SourcePackage,
+			SourceManifest:       body.SourceManifest,
+			SourceManifestSHA256: body.SourceManifestSHA256,
+			TargetBackend:        body.Backend,
+			SourceNodeID:         body.SourceNodeID,
+			DryRun:               body.DryRun,
+		})
+		if err != nil {
+			return convertMappedError(rt, err, result)
+		}
+		return convertSuccess(rt, result)
+	}
 	resolved, err := resolveTemplateIdentifierFn(ctx, sourceID)
 	if err != nil {
 		return convertMappedError(rt, err, nil)
@@ -89,6 +129,25 @@ func convertSnapshot(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		"SnapshotID": sourceID,
 		"Backend":    body.Backend,
 	}))
+	if isOfflineConvertRequest(body) {
+		if len(body.SourceManifest) > maxOfflineManifestBodyBytes {
+			return convertResponse(errorcode.ErrorCode_MasterParamsError, "source_manifest is too large", nil)
+		}
+		result, err := convertOfflineSnapshotFn(ctx, templatecenter.OfflineConvertRequest{
+			SourceID:             sourceID,
+			SourceBackend:        body.SourceBackend,
+			SourcePackage:        body.SourcePackage,
+			SourceManifest:       body.SourceManifest,
+			SourceManifestSHA256: body.SourceManifestSHA256,
+			TargetBackend:        body.Backend,
+			SourceNodeID:         body.SourceNodeID,
+			DryRun:               body.DryRun,
+		})
+		if err != nil {
+			return convertMappedError(rt, err, result)
+		}
+		return convertSuccess(rt, result)
+	}
 	result, err := convertSnapshotFn(ctx, sourceID, body.Backend)
 	if err != nil {
 		return convertMappedError(rt, err, result)
@@ -113,7 +172,9 @@ func convertMappedError(rt *CubeLog.RequestTrace, err error, result *templatecen
 		errors.Is(err, templatecenter.ErrConvertUnsupportedBackend),
 		errors.Is(err, templatecenter.ErrConvertTargetBackendRequired),
 		errors.Is(err, templatecenter.ErrConvertTargetBackendUnsupported),
-		errors.Is(err, templatecenter.ErrInvalidAlias):
+		errors.Is(err, templatecenter.ErrInvalidAlias),
+		errors.Is(err, templatecenter.ErrConvertOfflineInvalid),
+		errors.Is(err, templatecenter.ErrInvalidSnapshotName):
 		code = errorcode.ErrorCode_MasterParamsError
 	case errors.Is(err, templatecenter.ErrConvertSourceNotReady),
 		errors.Is(err, templatecenter.ErrConvertRemoteNotReady),
@@ -123,7 +184,8 @@ func convertMappedError(rt *CubeLog.RequestTrace, err error, result *templatecen
 		errors.Is(err, templatecenter.ErrConvertRequestMismatch),
 		errors.Is(err, templatecenter.ErrTemplateAttemptInProgress),
 		errors.Is(err, templatecenter.ErrTemplateNotReady),
-		errors.Is(err, templatecenter.ErrSnapshotExpired):
+		errors.Is(err, templatecenter.ErrSnapshotExpired),
+		errors.Is(err, templatecenter.ErrConvertOfflineConflict):
 		code = errorcode.ErrorCode_Conflict
 	}
 	if rt != nil {
@@ -144,6 +206,12 @@ func convertResponse(code errorcode.ErrorCode, msg string, result *templatecente
 		resp.ID = result.ID
 		resp.Backend = result.Backend
 		resp.NodeID = result.NodeID
+		resp.DryRun = result.DryRun
+		resp.Plan = result.Plan
 	}
 	return resp
+}
+
+func isOfflineConvertRequest(body *convertBackendRequest) bool {
+	return strings.EqualFold(strings.TrimSpace(body.SourceBackend), templatecenter.OfflineSourceBackend)
 }
